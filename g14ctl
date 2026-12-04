@@ -1059,13 +1059,14 @@ modes_json() {
   ' "$asusd_config" 2>/dev/null || printf '{}'
 }
 
-# The CPU clock ceiling. amd-pstate sets each core's user maximum when its
-# policy is created; if that happens while boost is off (power-saver), the
-# ceiling can stay at the base clock after boost comes back on.
+# The CPU clock ceiling: the lowest frequency limit any source places on the
+# cores. With boost on it should be the hardware maximum; when it isn't, some
+# limit (the user request, the firmware's _PPC, a thermal device) holds it.
 cpu_json() {
   local dir="/sys/devices/system/cpu/cpu0/cpufreq" ceiling hw boost
   boost=$(read_file "$dir/boost")
-  ceiling=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq 2>/dev/null | sort -n | head -n1)
+  # The fastest core's limit: compact cores top out lower by design.
+  ceiling=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq 2>/dev/null | sort -n | tail -n1)
   hw=$(cat /sys/devices/system/cpu/cpu*/cpufreq/amd_pstate_max_freq 2>/dev/null | sort -n | tail -n1)
   [[ -n "$hw" ]] || hw=$(cat /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq 2>/dev/null | sort -n | tail -n1)
   jq -cn --arg boost "$boost" --arg epp "$(read_file "$dir/energy_performance_preference")" \
@@ -1144,15 +1145,17 @@ dgpu_json() {
                elif ($util|num // 0) < 10 or bit(1) then "idle" elif bit(4) then "power" else "none" end)}'
 }
 
-# Restore every core's clock ceiling to the hardware maximum. Needs root, so
-# it runs in a terminal, explains itself and asks first.
+# Raise each core's own frequency request back to the hardware maximum. That
+# lifts a stale user cap; a firmware or thermal limit stays, and the result
+# says which. Needs root, so it runs in a terminal, explains itself and asks.
 cpu_ceiling_reset() {
-  local policy max
+  local policy max reply ceiling top boost
   printf '%s\n' \
     'The CPU clock ceiling is below what this processor can reach.' \
-    'This writes each core'"'"'s hardware maximum back into scaling_max_freq.' \
+    'This raises each core'"'"'s own frequency limit back to its hardware maximum.' \
+    'A limit set by the firmware or by temperature is not affected.' \
     'It lasts until the next boot and needs sudo.' ''
-  printf 'Restore the full clock range? [y/N] '
+  printf 'Raise the limit? [y/N] '
   read -r reply
   [[ "${reply,,}" == y ]] || { printf 'Nothing changed.\n'; return 0; }
   for policy in /sys/devices/system/cpu/cpufreq/policy*; do
@@ -1160,7 +1163,20 @@ cpu_ceiling_reset() {
     is_uint "$max" || continue
     printf '%s\n' "$max" | sudo tee "$policy/scaling_max_freq" >/dev/null
   done
-  printf 'Ceiling now %s MHz.\n' "$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort -n | head -n1) / 1000 ))"
+  ceiling=$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort -n | tail -n1) / 1000 ))
+  top=$( { cat /sys/devices/system/cpu/cpu*/cpufreq/amd_pstate_max_freq 2>/dev/null || cat /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq; } | sort -n | tail -n1)
+  top=$((top / 1000))
+  boost=$(read_file /sys/devices/system/cpu/cpu0/cpufreq/boost)
+  printf '\nCeiling now %s MHz of %s MHz.\n' "$ceiling" "$top"
+  if [[ "$boost" != 1 ]]; then
+    printf '%s\n' 'Boost is off in the current mode, so the base clock is the limit for now.' \
+      'Switch to Balanced or Performance to see the full range.'
+  elif ((ceiling * 10 < top * 9)); then
+    printf '%s\n' 'Still limited: another source, most likely the firmware, is holding the clock.' \
+      'G14 Controls cannot lift that one. A reboot usually clears it.'
+  else
+    printf 'Full clock range restored.\n'
+  fi
   refresh_widget
   printf 'Press Enter to close. '; read -r _
 }

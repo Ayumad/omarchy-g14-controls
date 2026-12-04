@@ -211,7 +211,7 @@
   "budget.sourceAc": "Plugged in, the CPU package may use up to %1 W, and the dGPU %2–%3 W plus up to %4 W of Dynamic Boost.",
   "budget.boost": "Quiet turns CPU boost off, so cores stop at their base clock. Balanced and Performance boost up to %1. Each mode also selects the firmware's own power and fan tables, which can't be read back.",
   "budget.learned": "Draw and battery life are averaged from your own time on battery, and dGPU limits are recorded while it's awake. Rows fill in as you use each mode.",
-  "budget.capped": "The CPU is held at %1 of %2. The kernel kept the base-clock ceiling from power saving after boost came back, so every mode is slower than it should be.",
-  "budget.fix": "Restore full CPU clock",
+  "budget.capped": "The CPU is held at %1 of %2 even though boost is on, so every mode runs slower than it should. A stale limit on the cores can be raised here; a limit from the firmware usually clears after a reboot.",
+  "budget.fix": "Try to raise the CPU limit",
   "budget.fixDetail": "Opens a terminal; asks before using sudo"
 }

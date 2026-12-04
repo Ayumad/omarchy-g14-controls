@@ -76,11 +76,13 @@ The panel works without a mouse:
   draw per mode, and the dGPU's power cap and peak draw while it is awake. It is
   kept in `~/.local/state/ayumad.g14-controls/learned`; delete that file to
   start over.
-- **A stuck CPU clock ceiling is flagged.** With amd-pstate, a core's maximum
-  clock can stay at its base clock after power-saver turns boost off and on
-  again, which slows every mode. The Graphics page says so and offers
-  **Restore full CPU clock**: it runs `g14ctl cpu-ceiling reset` in a terminal,
-  asks first, and uses `sudo`. The fix lasts until the next boot.
+- **A held-down CPU clock is flagged.** If boost is on but the cores can't
+  go past a lower limit, every mode is slower than it should be, and the
+  Graphics page says so. **Try to raise the CPU limit** runs
+  `g14ctl cpu-ceiling reset` in a terminal, asks first and uses `sudo`. It
+  lifts a stale limit on the cores themselves, then reports whether anything
+  else, such as the firmware, is still holding the clock. A firmware limit
+  usually clears after a reboot.
 - **GPU mode changes wait for a reboot.** The firmware queues the change. The
   bar and panel show the queued mode until the next boot; the running session is
   left alone.
