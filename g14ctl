@@ -1150,6 +1150,19 @@ dgpu_json() {
 # says which. Needs root, so it runs in a terminal, explains itself and asks.
 cpu_ceiling_reset() {
   local policy max reply ceiling top boost
+  # With boost off (Quiet, or power-saver), the base clock is the intended
+  # limit, and raising scaling_max_freq can't change it. Say so instead of
+  # asking for sudo to do nothing.
+  boost=$(read_file /sys/devices/system/cpu/cpu0/cpufreq/boost)
+  if [[ "$boost" == 0 ]]; then
+    ceiling=$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort -n | tail -n1) / 1000 ))
+    printf '%s\n' \
+      "CPU boost is off in the current mode, so the cores stop at their base clock (${ceiling} MHz)." \
+      'That is intended, not a cap, and nothing here can raise it.' \
+      'Switch to Balanced or Performance to turn boost on, then check again.' ''
+    printf 'Press Enter to close. '; read -r _
+    return 0
+  fi
   printf '%s\n' \
     'The CPU clock ceiling is below what this processor can reach.' \
     'This raises each core'"'"'s own frequency limit back to its hardware maximum.' \
