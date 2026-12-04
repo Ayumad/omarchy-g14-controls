@@ -110,5 +110,68 @@ test("auto refresh rate", () => {
   assert.equal(M.autoRefreshRate([], true), 0)
 })
 
+test("runtime and hours", () => {
+  assert.equal(M.runtimeHours(60, 20), 3)
+  assert.ok(Number.isNaN(M.runtimeHours(60, 0)))
+  assert.equal(M.formatHours(2.75), "2h 45m")
+  assert.equal(M.formatHours(0.5), "30m")
+  assert.equal(M.formatHours(3), "3h")
+  assert.equal(M.formatHours(NaN), "—")
+})
+
+test("clock and memory formats", () => {
+  assert.equal(M.formatGhz(5158), "5.2 GHz")
+  assert.equal(M.formatGhz(null), "—")
+  assert.equal(M.formatMemory(512), "512 MB")
+  assert.equal(M.formatMemory(15591), "15 GB")
+  assert.equal(M.formatMemory(2048), "2.0 GB")
+})
+
+const budget = {
+  modes: { Quiet: { epp: "Power", boost: false, custom: null }, Balanced: { boost: true }, Performance: { boost: true, custom: { NvTgp: 90 } } },
+  cpu: { boost: true, ceiling_mhz: 5158, max_mhz: 5158, capped: false },
+  battery: { now_wh: 30, full_wh: 60 },
+  learned: { "draw.Quiet": 12, "draw.Performance": 30, cpu_base_mhz: 2000, "dgpu_cap.battery.Quiet": 45, "dgpu_cap.ac.Performance": 120 }
+}
+
+test("budget rows on battery", () => {
+  const rows = M.budgetRows(budget, true)
+  assert.deepEqual(rows.map(r => r.profile), ["Quiet", "Balanced", "Performance"])
+  assert.equal(rows[0].cpuMhz, 2000)
+  assert.equal(rows[1].cpuMhz, 5158)
+  assert.equal(rows[0].hours, 5)
+  assert.equal(rows[2].hours, 2)
+  assert.ok(Number.isNaN(rows[1].draw))
+  assert.equal(rows[0].dgpuCap, 45)
+  assert.ok(Number.isNaN(rows[2].dgpuCap))
+  assert.deepEqual(rows[2].custom, { NvTgp: 90 })
+})
+
+test("budget rows on AC use AC learning", () => {
+  const rows = M.budgetRows(budget, false)
+  assert.equal(rows[2].dgpuCap, 120)
+  assert.ok(Number.isNaN(rows[0].dgpuCap))
+})
+
+test("capped ceiling limits boosted modes", () => {
+  const capped = Object.assign({}, budget, { cpu: { boost: true, ceiling_mhz: 2000, max_mhz: 5158, capped: true } })
+  assert.equal(M.budgetRows(capped, true)[2].cpuMhz, 2000)
+})
+
+test("dGPU battery cost", () => {
+  const c = M.dgpuBatteryCost(30, 20, 5)
+  assert.equal(c.share, 0.25)
+  assert.equal(c.hours, 1.5)
+  assert.equal(c.hoursWithout, 2)
+  assert.equal(M.dgpuBatteryCost(30, 5, 6), null)
+  assert.equal(M.dgpuBatteryCost(null, 20, 5), null)
+})
+
+test("learned ranges", () => {
+  const l = { "range.ac.nv_tgp.min": 80, "range.ac.nv_tgp.max": 95 }
+  assert.deepEqual(M.rangeOf(l, "ac", "nv_tgp"), { min: 80, max: 95 })
+  assert.equal(M.rangeOf(l, "battery", "nv_tgp"), null)
+})
+
 if (failed) { console.log(failed + " failed"); process.exit(1) }
 console.log("all passed")

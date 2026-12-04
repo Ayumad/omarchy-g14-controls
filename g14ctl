@@ -4,8 +4,9 @@ set -euo pipefail
 # g14ctl — the allowlisted controller behind the G14 Controls Omarchy plugin.
 #
 # Everything goes through the supported asusd/asusctl stack (or Hyprland for
-# the display), with the logged-in user's permissions. Nothing here asks for
-# administrative access, and nothing here ever wakes the discrete GPU: status
+# the display), with the logged-in user's permissions. The one exception is
+# `cpu-ceiling reset`, which asks first and uses sudo in a terminal. Nothing
+# here ever wakes the discrete GPU: status
 # and telemetry read sysfs, and the NVIDIA tools are only consulted when the
 # dGPU is already awake.
 
@@ -43,6 +44,7 @@ runtime_dir="${XDG_RUNTIME_DIR:-$state_dir}/$plugin_id"
 aura_lock_file="$state_dir/keyboard-lighting.lock"
 gpu_pending_file="$state_dir/gpu-mode.pending"
 gpu_names_file="$cache_dir/gpu-names"
+learned_file="$state_dir/learned"
 notification_file="$runtime_dir/notification-id"
 aura_lock_hook="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/hooks/theme-set.d/ayumad-g14-controls"
 aura_lock_hook_template="$plugin_dir/theme-set-hook"
@@ -63,8 +65,10 @@ readonly slash_mode_ids="Static Bounce Slash Loading BitStream Transmission Flow
 
 read_file() {
   local path="$1" fallback="${2:-}"
+  local value=""
   if [[ -r "$path" ]]; then
-    tr -d '\n' < "$path" 2>/dev/null || printf '%s' "$fallback"
+    { IFS= read -r -d '' value < "$path"; } 2>/dev/null || [[ -n "$value" ]] || { printf '%s' "$fallback"; return 0; }
+    printf '%s' "${value//$'\n'/}"
   else
     printf '%s' "$fallback"
   fi
@@ -496,19 +500,17 @@ dgpu_runtime() {
 
 # Which of the user's own processes hold the dGPU open (and so keep it awake).
 dgpu_users() {
-  local slot card render pid fds name seen=" "
+  local slot card render pid name seen=" "
   slot=$(dgpu_slot)
   [[ -n "$slot" ]] || { printf '[]'; return; }
   card=$(readlink -f "/dev/dri/by-path/pci-$slot-card" 2>/dev/null || true)
   render=$(readlink -f "/dev/dri/by-path/pci-$slot-render" 2>/dev/null || true)
-  for pid in /proc/[0-9]*; do
-    [[ -O "$pid" ]] || continue
-    fds=$(find "$pid/fd" -maxdepth 1 -type l -lname '/dev/*' -printf '%l\n' 2>/dev/null) || continue
-    if grep -qxE "/dev/nvidia[0-9]+${card:+|$card}${render:+|$render}" <<< "$fds"; then
-      name=$(read_file "$pid/comm")
-      [[ -n "$name" && "$seen" != *" $name "* ]] && seen+="$name "
-    fi
-  done
+  while read -r pid; do
+    name=$(read_file "/proc/$pid/comm")
+    [[ -n "$name" && "$seen" != *" $name "* ]] && seen+="$name "
+  done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l -user "$(id -u)" -lname '/dev/*' -printf '%h %l\n' 2>/dev/null \
+    | awk -v card="$card" -v render="$render" '$2 ~ /^\/dev\/nvidia[0-9]+$/ || (card != "" && $2 == card) || (render != "" && $2 == render) { split($1, a, "/"); print a[3] }' \
+    | sort -un)
   # shellcheck disable=SC2086
   printf '%s\n' $seen | jq -R . | jq -sc 'map(select(length > 0))'
 }
@@ -857,6 +859,7 @@ status_json() {
     --arg charge_limit "$(read_file "$bat/charge_control_end_threshold")" \
     --arg boot_sound "$(attr_value boot_sound)" --arg overdrive "$(attr_value panel_overdrive)" \
     --argjson display "$(internal_display_json)" \
+    --argjson budget "$(budget_json "${active:-Balanced}")" \
     '{
       model:$model, board:$board,
       profile:$profile, ac_profile:$ac, battery_profile:$battery, auto:($ac != $battery),
@@ -869,7 +872,7 @@ status_json() {
       charge_limit:($charge_limit | tonumber? // null),
       boot_sound:(if $boot_sound == "" then null else $boot_sound == "1" end),
       overdrive:(if $overdrive == "" then null else $overdrive == "1" end),
-      display:$display
+      display:$display, budget:$budget
     }'
 }
 
@@ -884,7 +887,7 @@ milli() { local v; v=$(read_file "$1"); is_uint "$v" && printf '%d' $(((v + 500)
 
 telemetry_json() {
   local cpu igpu asus bat runtime dgpu_temp=null dgpu_power=null current voltage power=null
-  local cpu_fan=null gpu_fan=null mid_fan=null full design health=null label i
+  local cpu_fan=null gpu_fan=null mid_fan=null full design health=null label i src profile dgpu
   cpu=$(hwmon_by_name k10temp); [[ -n "$cpu" ]] || cpu=$(hwmon_by_name coretemp)
   igpu=$(hwmon_by_name amdgpu)
   asus=$(hwmon_by_name asus)
@@ -900,11 +903,11 @@ telemetry_json() {
     done
   fi
   runtime=$(dgpu_runtime)
-  if [[ "$runtime" == active ]] && command -v nvidia-smi >/dev/null 2>&1; then
-    IFS=', ' read -r dgpu_temp dgpu_power < <(timeout 2 nvidia-smi --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | head -n1) || true
-    is_uint "$dgpu_temp" || dgpu_temp=null
-    [[ "$dgpu_power" =~ ^[0-9.]+$ ]] && dgpu_power=$(printf '%.0f' "$dgpu_power") || dgpu_power=null
-  fi
+  on_battery && src=battery || src=ac
+  profile=$(canonical_profile "$(read_file /sys/firmware/acpi/platform_profile)" || printf 'Balanced')
+  dgpu=null
+  [[ "$runtime" == active ]] && dgpu=$(dgpu_json "$src" "$profile")
+  dgpu_temp=$(jq -r '.temp // "null"' <<< "$dgpu"); dgpu_power=$(jq -r 'if .power then (.power | round) else "null" end' <<< "$dgpu")
   bat=$(battery_dir)
   if [[ -n "$bat" ]]; then
     if [[ -r "$bat/power_now" ]]; then
@@ -932,11 +935,234 @@ telemetry_json() {
     --argjson battery_health "${health:-null}" \
     --argjson battery_cycles "$( [[ -n "$bat" ]] && read_file "$bat/cycle_count" null || echo null)" \
     --argjson on_battery "$(on_battery && echo true || echo false)" \
-    '{cpu_temp:$cpu_temp, igpu_temp:$igpu_temp, igpu_power:$igpu_power,
+    --argjson igpu "$(igpu_json)" --argjson dgpu "$dgpu" \
+    --arg cpu_clock "$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | sort -n | tail -n1)" \
+    '{cpu_temp:$cpu_temp, igpu_temp:$igpu_temp, igpu_power:$igpu_power, igpu:$igpu, dgpu:$dgpu,
+      cpu_clock_mhz:(($cpu_clock | tonumber? // 0) / 1000 | round),
       cpu_fan:$cpu_fan, gpu_fan:$gpu_fan, mid_fan:$mid_fan,
       dgpu_runtime:$runtime, dgpu_temp:$dgpu_temp, dgpu_power:$dgpu_power, dgpu_users:$dgpu_users,
       battery_percent:$battery_percent, battery_status:$battery_status, battery_power:$battery_power,
       battery_health:$battery_health, battery_cycles:$battery_cycles, on_battery:$on_battery}'
+}
+
+# -------------------------------------------------------------- power budget
+#
+# Each mode's real power limits live in the firmware (the EC and AMD PMF) and
+# can't be read back. What can be read is gathered here: each mode's CPU
+# energy preference and boost, any custom limits, the ranges the kernel allows
+# on each power source, and what this machine has actually been seen doing in
+# each mode: battery draw, APU package power and the dGPU's enforced cap.
+
+# learn: reads "KIND KEY VALUE" lines. KIND is avg (running mean over the last
+# 60 samples), max, min or set. The file is rewritten only when it changes.
+learn() {
+  local current next
+  current=$( [[ -r "$learned_file" ]] && cat -- "$learned_file" || true)
+  next=$(awk '
+    FNR == NR { if ($1 ~ /^(avg|max|min|set)$/ && $3 ~ /^[0-9]+(\.[0-9]+)?$/) { kind[$2] = $1; val[$2] = $3; order[++k] = $2 }; next }
+    NF >= 2 { v[$1] = $2 + 0; n[$1] = $3 + 0; keys[++m] = $1 }
+    END {
+      for (i = 1; i <= k; i++) {
+        key = order[i]; x = val[key] + 0
+        if (!(key in v)) { v[key] = x; n[key] = 1; keys[++m] = key; continue }
+        if (kind[key] == "avg") { n[key] = (n[key] < 60) ? n[key] + 1 : 60; v[key] += (x - v[key]) / n[key] }
+        else if (kind[key] == "max") { if (x > v[key]) v[key] = x }
+        else if (kind[key] == "min") { if (x < v[key]) v[key] = x }
+        else v[key] = x
+      }
+      for (i = 1; i <= m; i++) printf "%s %.1f %d\n", keys[i], v[keys[i]], n[keys[i]]
+    }
+  ' - <(printf '%s\n' "$current") | sort)
+  [[ "$next" == "$current" ]] || write_private "$learned_file" "$next"
+}
+
+learned_json() {
+  [[ -r "$learned_file" ]] || { printf '{}'; return; }
+  awk 'NF >= 2 { printf "%s\"%s\":%s", (n++ ? "," : ""), $1, $2 + 0 } BEGIN { printf "{" } END { printf "}" }' "$learned_file"
+}
+
+apu_power_watts() {
+  local amd
+  amd=$(hwmon_by_name amdgpu)
+  [[ -n "$amd" && -r "$amd/power1_input" ]] || return 0
+  awk -v p="$(read_file "$amd/power1_input")" 'BEGIN { if (p ~ /^[0-9]+$/) printf "%.1f", p / 1000000 }'
+}
+
+battery_watts() {
+  local bat="$1" current voltage
+  if [[ -r "$bat/power_now" ]]; then
+    awk -v p="$(read_file "$bat/power_now")" 'BEGIN { if (p ~ /^[0-9]+$/) printf "%.1f", p / 1000000 }'
+  else
+    current=$(read_file "$bat/current_now"); voltage=$(read_file "$bat/voltage_now")
+    is_uint "$current" && is_uint "$voltage" && awk -v c="$current" -v v="$voltage" 'BEGIN { printf "%.1f", c * v / 1e12 }'
+  fi
+  return 0
+}
+
+# Sampled with each status read, at most once a minute.
+learn_status_sample() {
+  local profile="$1" src bat draw apu name lo hi lines=""
+  if [[ -r "$learned_file" ]] && (( $(date +%s) - $(stat -c %Y -- "$learned_file" 2>/dev/null || echo 0) < 55 )); then
+    return 0
+  fi
+  on_battery && src=battery || src=ac
+  bat=$(battery_dir)
+  if [[ "$src" == battery && -n "$bat" && "$(read_file "$bat/status")" == Discharging ]]; then
+    draw=$(battery_watts "$bat")
+    [[ -n "$draw" ]] && lines+="avg draw.$profile $draw"$'\n'
+  fi
+  apu=$(apu_power_watts)
+  [[ -n "$apu" ]] && lines+="max apu.$src.$profile $apu"$'\n'
+  for name in $ppt_names; do
+    lo=$(attr_meta "$name" min_value); hi=$(attr_meta "$name" max_value)
+    is_uint "$lo" && is_uint "$hi" && lines+="set range.$src.$name.min $lo"$'\n'"set range.$src.$name.max $hi"$'\n'
+  done
+  if [[ "$(read_file /sys/devices/system/cpu/cpu0/cpufreq/boost)" == 0 ]]; then
+    lo=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq 2>/dev/null | sort -n | head -n1)
+    is_uint "$lo" && lines+="set cpu_base_mhz $((lo / 1000))"$'\n'
+  fi
+  lines+="set stamp $(date +%s)"$'\n'
+  printf '%s' "$lines" | learn
+}
+
+# Per-mode facts for the power source in use: CPU energy preference, whether
+# power-profiles-daemon allows CPU boost, and any custom limits.
+modes_json() {
+  local table ppd=false
+  on_battery && table=dc_profile_tunings || table=ac_profile_tunings
+  [[ "$(read_file /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver)" == amd-pstate* ]] \
+    && command -v powerprofilesctl >/dev/null 2>&1 && ppd=true
+  awk -v table="$table" -v ppd="$ppd" '
+    function json_epp(p) { return (p in epp) ? "\"" epp[p] "\"" : "null" }
+    /profile_quiet_epp:/ { gsub(/[ ,]/, "", $2); epp["Quiet"] = $2 }
+    /profile_balanced_epp:/ { gsub(/[ ,]/, "", $2); epp["Balanced"] = $2 }
+    /profile_performance_epp:/ { gsub(/[ ,]/, "", $2); epp["Performance"] = $2 }
+    $0 ~ "^[[:space:]]*" table ":" { inside = 1; next }
+    inside && /^[[:space:]]*[a-z_]+_profile_tunings:|^[[:space:]]*armoury_settings:/ { inside = 0 }
+    inside && /^[[:space:]]*(Quiet|Balanced|Performance):/ { p = $1; sub(/:.*/, "", p); next }
+    inside && p != "" && /enabled:/ { enabled[p] = ($0 ~ /true/) ? "true" : "false"; next }
+    inside && p != "" && /^[[:space:]]*[A-Za-z0-9]+:[[:space:]]*[0-9]+/ {
+      k = $1; sub(/:.*/, "", k); v = $2; gsub(/[^0-9]/, "", v)
+      group[p] = group[p] (group[p] == "" ? "" : ",") "\"" k "\":" v
+    }
+    END {
+      printf "{"
+      split("Quiet Balanced Performance", names, " ")
+      for (i = 1; i <= 3; i++) {
+        p = names[i]
+        boost = (ppd == "true") ? ((p == "Quiet") ? "false" : "true") : "null"
+        custom = (enabled[p] == "true") ? "{" group[p] "}" : "null"
+        printf "%s\"%s\":{\"epp\":%s,\"boost\":%s,\"custom\":%s}", (i > 1 ? "," : ""), p, json_epp(p), boost, custom
+      }
+      printf "}"
+    }
+  ' "$asusd_config" 2>/dev/null || printf '{}'
+}
+
+# The CPU clock ceiling. amd-pstate sets each core's user maximum when its
+# policy is created; if that happens while boost is off (power-saver), the
+# ceiling can stay at the base clock after boost comes back on.
+cpu_json() {
+  local dir="/sys/devices/system/cpu/cpu0/cpufreq" ceiling hw boost
+  boost=$(read_file "$dir/boost")
+  ceiling=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq 2>/dev/null | sort -n | head -n1)
+  hw=$(cat /sys/devices/system/cpu/cpu*/cpufreq/amd_pstate_max_freq 2>/dev/null | sort -n | tail -n1)
+  [[ -n "$hw" ]] || hw=$(cat /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq 2>/dev/null | sort -n | tail -n1)
+  jq -cn --arg boost "$boost" --arg epp "$(read_file "$dir/energy_performance_preference")" \
+    --arg ceiling "$ceiling" --arg hw "$hw" --arg driver "$(read_file "$dir/scaling_driver")" \
+    '($ceiling | tonumber? // 0) as $c | ($hw | tonumber? // 0) as $h |
+     {driver:$driver, boost:(if $boost == "" then null else $boost == "1" end), epp:$epp,
+      ceiling_mhz:(($c / 1000) | round), max_mhz:(($h / 1000) | round),
+      capped:($boost == "1" and $h > 0 and $c > 0 and $c < $h * 0.9)}'
+}
+
+battery_energy_json() {
+  local bat now full design volts
+  bat=$(battery_dir)
+  [[ -n "$bat" ]] || { printf 'null'; return; }
+  if [[ -r "$bat/energy_now" ]]; then
+    now=$(read_file "$bat/energy_now"); full=$(read_file "$bat/energy_full"); design=$(read_file "$bat/energy_full_design")
+    jq -cn --arg n "$now" --arg f "$full" --arg d "$design" \
+      '{now_wh:(($n|tonumber? // 0)/1e6), full_wh:(($f|tonumber? // 0)/1e6), design_wh:(($d|tonumber? // 0)/1e6)}'
+  else
+    now=$(read_file "$bat/charge_now"); full=$(read_file "$bat/charge_full"); design=$(read_file "$bat/charge_full_design")
+    volts=$(read_file "$bat/voltage_min_design" "$(read_file "$bat/voltage_now")")
+    jq -cn --arg n "$now" --arg f "$full" --arg d "$design" --arg v "$volts" \
+      '($v|tonumber? // 0) as $v | {now_wh:(($n|tonumber? // 0)*$v/1e12), full_wh:(($f|tonumber? // 0)*$v/1e12), design_wh:(($d|tonumber? // 0)*$v/1e12)}'
+  fi
+}
+
+budget_json() {
+  local profile="$1"
+  learn_status_sample "$profile" || true
+  jq -cn --argjson modes "$(modes_json)" --argjson cpu "$(cpu_json)" \
+    --argjson battery "$(battery_energy_json)" --argjson learned "$(learned_json)" \
+    '{modes:$modes, cpu:$cpu, battery:$battery, learned:$learned}'
+}
+
+# Integrated GPU: clock, load and memory, read from amdgpu.
+igpu_json() {
+  local slot dev amd clock_max
+  slot=$(igpu_slot); dev="/sys/bus/pci/devices/$slot"
+  [[ -n "$slot" && -d "$dev" ]] || { printf 'null'; return; }
+  amd=$(hwmon_by_name amdgpu)
+  clock_max=$(awk '{ v = $2; sub(/[Mm]hz.*/, "", v); if (v + 0 > m) m = v + 0 } END { print m + 0 }' "$dev/pp_dpm_sclk" 2>/dev/null)
+  jq -cn --arg clock "$( [[ -n "$amd" ]] && read_file "$amd/freq1_input")" --arg clock_max "${clock_max:-0}" \
+    --arg busy "$(read_file "$dev/gpu_busy_percent")" --arg vram "$(read_file "$dev/mem_info_vram_total")" \
+    --arg gtt "$(read_file "$dev/mem_info_gtt_total")" --arg level "$(read_file "$dev/power_dpm_force_performance_level")" \
+    --arg apu "$(apu_power_watts)" \
+    '{clock_mhz:(($clock|tonumber? // null) | if . then (. / 1e6 | round) else null end),
+      clock_max_mhz:($clock_max|tonumber? // null), busy:($busy|tonumber? // null),
+      vram_mb:(($vram|tonumber? // 0) / 1048576 | round), shared_mb:(($gtt|tonumber? // 0) / 1048576 | round),
+      dpm:$level, apu_power:($apu|tonumber? // null)}'
+}
+
+# Discrete GPU details, only while it is already awake.
+dgpu_json() {
+  local src="$1" profile="$2" line pstate power cap def max clock clock_max mem util temp reasons vram
+  command -v nvidia-smi >/dev/null 2>&1 || { printf 'null'; return; }
+  line=$(timeout 2 nvidia-smi --query-gpu=pstate,power.draw,enforced.power.limit,power.default_limit,power.max_limit,clocks.gr,clocks.max.gr,clocks.mem,utilization.gpu,temperature.gpu,clocks_event_reasons.active,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1) || true
+  [[ -n "$line" ]] || { printf 'null'; return; }
+  IFS=',' read -r pstate power cap def max clock clock_max mem util temp reasons vram <<< "${line// /}"
+  {
+    [[ "$cap" =~ ^[0-9.]+$ ]] && printf 'max dgpu_cap.%s.%s %s\n' "$src" "$profile" "$cap"
+    [[ "$power" =~ ^[0-9.]+$ ]] && printf 'max dgpu_peak.%s.%s %s\n' "$src" "$profile" "$power"
+    [[ "$max" =~ ^[0-9.]+$ ]] && printf 'set dgpu_max_cap %s\n' "$max"
+    [[ "$pstate" == P8 && "$power" =~ ^[0-9.]+$ ]] && printf 'avg dgpu_idle %s\n' "$power"
+  } | learn
+  jq -cn --arg pstate "$pstate" --arg power "$power" --arg cap "$cap" --arg def "$def" --arg max "$max" \
+    --arg clock "$clock" --arg clock_max "$clock_max" --arg mem "$mem" --arg util "$util" --arg temp "$temp" \
+    --arg reasons "$reasons" --arg vram "$vram" \
+    'def num: tonumber? // null;
+     ($reasons | ltrimstr("0x") | ascii_downcase) as $hex |
+     ([$hex | explode[] | if . >= 97 then . - 87 else . - 48 end] | reduce .[] as $d (0; . * 16 + $d)) as $bits |
+     def bit($b): (($bits / $b | floor) % 2) == 1;
+     {pstate:$pstate, power:($power|num), cap:($cap|num), default_cap:($def|num), max_cap:($max|num),
+      clock_mhz:($clock|num), clock_max_mhz:($clock_max|num), mem_clock_mhz:($mem|num),
+      util:($util|num), temp:($temp|num), vram_mb:($vram|num),
+      limiter:(if bit(64) or bit(32) then "thermal" elif bit(8) or bit(128) then "hardware"
+               elif ($util|num // 0) < 10 or bit(1) then "idle" elif bit(4) then "power" else "none" end)}'
+}
+
+# Restore every core's clock ceiling to the hardware maximum. Needs root, so
+# it runs in a terminal, explains itself and asks first.
+cpu_ceiling_reset() {
+  local policy max
+  printf '%s\n' \
+    'The CPU clock ceiling is below what this processor can reach.' \
+    'This writes each core'"'"'s hardware maximum back into scaling_max_freq.' \
+    'It lasts until the next boot and needs sudo.' ''
+  printf 'Restore the full clock range? [y/N] '
+  read -r reply
+  [[ "${reply,,}" == y ]] || { printf 'Nothing changed.\n'; return 0; }
+  for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+    max=$(read_file "$policy/amd_pstate_max_freq" "$(read_file "$policy/cpuinfo_max_freq")")
+    is_uint "$max" || continue
+    printf '%s\n' "$max" | sudo tee "$policy/scaling_max_freq" >/dev/null
+  done
+  printf 'Ceiling now %s MHz.\n' "$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort -n | head -n1) / 1000 ))"
+  refresh_widget
+  printf 'Press Enter to close. '; read -r _
 }
 
 # ------------------------------------------------------------------- hotkeys
@@ -1137,6 +1363,7 @@ usage() {
 Usage: g14ctl COMMAND [ARGS]
 
   status                         JSON state for the plugin
+  budget                         JSON power budget: each mode's facts and what it has been seen doing
   telemetry                      JSON sensor readings (never wakes the dGPU)
   fans [PROFILE]                 JSON fan curves for a profile (default: active)
 
@@ -1164,6 +1391,7 @@ Usage: g14ctl COMMAND [ARGS]
   boot-sound on|off
   airplane
   hotkeys guide|capture|setup|remove|status
+  cpu-ceiling reset              restore the CPU clock ceiling (asks first, needs sudo)
   gui
 EOF
   exit 2
@@ -1172,6 +1400,8 @@ EOF
 case "${1:-status}" in
   status) status_json ;;
   telemetry) telemetry_json ;;
+  budget) read -r _p _ _ < <(profile_state); budget_json "${_p:-Balanced}" ;;
+  cpu-ceiling) [[ "${2:-}" == reset ]] || die "usage: cpu-ceiling reset"; cpu_ceiling_reset ;;
   fans) fans_json "${2:-}" ;;
   profile) set_profile "${2:-}" "${3:-}" "${4:-}" ;;
   tuning) set_tuning "${2:-}" ;;

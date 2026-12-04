@@ -12,7 +12,8 @@
 
 G14 Controls brings what [G-Helper](https://github.com/seerge/g-helper) does on
 Windows to Omarchy. It talks to the supported `asusctl` / `asusd` stack. It
-never needs root and never pokes the EC directly. Everything it draws comes
+never touches the EC directly, and needs root only for one optional fix you
+run yourself. Everything it draws comes
 from the active Omarchy theme: colours, font, corner radius and animation
 speed.
 
@@ -39,7 +40,7 @@ every two seconds, and only while the panel is open.
 | Page | What it does |
 | --- | --- |
 | **Power** | Quiet / Balanced / Performance, or **Auto**: one mode on AC and another on battery. A custom **fan curve** per mode and fan, drawn as an eight-point graph with the live temperature marked. **Power limits** (SPL, SPPT, FPPT, dGPU boost, TGP, temperature target), each showing its firmware default. |
-| **Graphics** | **Integrated**, **Hybrid** or **Ultimate** (MUX). Shows the exact GPU names, whether the dGPU is awake, and which apps are keeping it awake. **Refresh rate**: Auto (lowest on battery, highest on AC) or a fixed rate. **Panel overdrive.** |
+| **Graphics** | **Integrated**, **Hybrid** or **Ultimate** (MUX), each with what it costs in battery life. **Power by mode**: for the power source in use, what each mode allows (CPU boost clock or base clock, the dGPU power cap) and what it has really drawn on battery, with the battery life that gives. The **integrated GPU**: clock, load, memory and APU package power. The **discrete GPU**: P-state, clock, power against its cap, temperature, what is limiting it, which apps keep it awake, and how much battery life it is costing right now. **Refresh rate**: Auto (lowest on battery, highest on AC) or a fixed rate. **Panel overdrive.** |
 | **Lighting** | Keyboard brightness. The Aura effects the firmware supports, with colour, second colour and speed. **Theme** lights the keys in the theme's accent. **Keep through theme changes** stops Omarchy recolouring the keyboard. A **backlight timeout**, optionally on battery only. **Slash**: on/off, animation, brightness, interval, and when it shows (boot, sleep, shutdown, on battery, low battery). |
 | **Battery** | Charge, draw, health and cycle count. **Charge limit** with 60 / 80 / 100 presets or any value from 20 to 100. **Charge to 100% once.** |
 | **System** | Boot sound. When the keyboard lights up (boot, awake, sleep, shutdown). **Hotkeys** setup. Which bar glyphs to show. A shortcut to ROG Control Center. |
@@ -68,6 +69,18 @@ The panel works without a mouse:
   Choosing a fixed mode uses it on both power sources.
 - **The dGPU is never woken to be measured.** Its temperature and power are read
   only while it is already awake. While it sleeps, the panel says so.
+- **Power by mode is measured, not guessed.** Each mode's real limits live in
+  the firmware and can't be read back. The table combines what can be read
+  (each mode's CPU boost, the ranges the kernel allows on AC and on battery,
+  any custom limits) with what this machine has been seen doing: average battery
+  draw per mode, and the dGPU's power cap and peak draw while it is awake. It is
+  kept in `~/.local/state/ayumad.g14-controls/learned`; delete that file to
+  start over.
+- **A stuck CPU clock ceiling is flagged.** With amd-pstate, a core's maximum
+  clock can stay at its base clock after power-saver turns boost off and on
+  again, which slows every mode. The Graphics page says so and offers
+  **Restore full CPU clock**: it runs `g14ctl cpu-ceiling reset` in a terminal,
+  asks first, and uses `sudo`. The fix lasts until the next boot.
 - **GPU mode changes wait for a reboot.** The firmware queues the change. The
   bar and panel show the queued mode until the next boot; the running session is
   left alone.
@@ -86,8 +99,8 @@ The panel works without a mouse:
 - Optional: `nvidia-utils` for dGPU sensors, `wev` to capture hotkeys,
   `rog-control-center` for the shortcut on the System page
 
-`g14ctl`, the bundled helper, runs as your user and never asks for elevated
-rights. Like all Omarchy shell plugins, the plugin is not sandboxed: read the
+`g14ctl`, the bundled helper, runs as your user. The only command that uses
+`sudo` is `cpu-ceiling reset`, and only when you run it in a terminal and agree. Like all Omarchy shell plugins, the plugin is not sandboxed: read the
 code before you install it.
 
 ## Install

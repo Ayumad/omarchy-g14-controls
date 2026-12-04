@@ -171,10 +171,98 @@ function autoRefreshRate(rates, onBattery) {
   return onBattery ? sorted[0] : sorted[sorted.length - 1]
 }
 
+
+// ---------------------------------------------------------------- power budget
+
+function num(value) {
+  var n = Number(value)
+  return (value === null || value === undefined || value === "" || !isFinite(n)) ? NaN : n
+}
+
+// Hours a battery holding `wh` lasts at a steady `watts`.
+function runtimeHours(wh, watts) {
+  var e = num(wh), w = num(watts)
+  return (e > 0 && w > 0.5) ? e / w : NaN
+}
+
+function formatHours(hours) {
+  var h = num(hours)
+  if (!(h >= 0)) return "—"
+  var total = Math.round(h * 60)
+  var whole = Math.floor(total / 60), minutes = total % 60
+  if (whole === 0) return minutes + "m"
+  return minutes === 0 ? whole + "h" : whole + "h " + (minutes < 10 ? "0" : "") + minutes + "m"
+}
+
+function formatMemory(mb) {
+  var n = num(mb)
+  if (!(n > 0)) return "—"
+  return n >= 1024 ? (n / 1024).toFixed(n >= 10240 ? 0 : 1) + " GB" : Math.round(n) + " MB"
+}
+
+function formatGhz(mhz) {
+  var n = num(mhz)
+  return n > 0 ? (n / 1000).toFixed(1) + " GHz" : "—"
+}
+
+function learnedValue(learned, key) {
+  return learned && learned[key] !== undefined ? num(learned[key]) : NaN
+}
+
+// One row per mode for the power source in use: CPU clock it may reach, the
+// dGPU cap seen in that mode, typical battery draw and the runtime that gives.
+function budgetRows(budget, onBattery) {
+  var b = budget || {}
+  var modes = b.modes || {}
+  var cpu = b.cpu || {}
+  var learned = b.learned || {}
+  var battery = b.battery || {}
+  var src = onBattery ? "battery" : "ac"
+  // Without boost a core stops at its base clock, learned while boost was off.
+  var base = cpu.boost === false ? num(cpu.ceiling_mhz) : learnedValue(learned, "cpu_base_mhz")
+  var top = cpu.capped ? num(cpu.ceiling_mhz) : num(cpu.max_mhz)
+  return PROFILES.map(function(p) {
+    var m = modes[p] || {}
+    var draw = learnedValue(learned, "draw." + p)
+    var boost = m.boost
+    // A boosted mode reaches the hardware maximum unless the ceiling is lower.
+    var cpuMhz = boost === false ? base : top
+    return {
+      profile: p,
+      boost: boost,
+      epp: m.epp || "",
+      custom: m.custom || null,
+      cpuMhz: cpuMhz,
+      apuPeak: learnedValue(learned, "apu." + src + "." + p),
+      dgpuCap: learnedValue(learned, "dgpu_cap." + src + "." + p),
+      dgpuPeak: learnedValue(learned, "dgpu_peak." + src + "." + p),
+      draw: draw,
+      hours: runtimeHours(battery.full_wh, draw)
+    }
+  })
+}
+
+// The dGPU's share of the battery while it is awake: how much longer the
+// remaining charge would last without it.
+function dgpuBatteryCost(nowWh, drawWatts, dgpuWatts) {
+  var e = num(nowWh), d = num(drawWatts), g = num(dgpuWatts)
+  if (!(e > 0 && d > 0.5 && g > 0 && g < d)) return null
+  var withIt = e / d, without = e / (d - g)
+  return { share: g / d, hours: withIt, hoursWithout: without, extra: without - withIt }
+}
+
+function rangeOf(learned, src, name) {
+  var lo = learnedValue(learned, "range." + src + "." + name + ".min")
+  var hi = learnedValue(learned, "range." + src + "." + name + ".max")
+  return (hi === hi) ? { min: lo, max: hi } : null
+}
+
 if (typeof module !== "undefined") module.exports = {
   PROFILES: PROFILES, GPU_MODES: GPU_MODES, profileGlyph: profileGlyph, profileLevel: profileLevel,
   gpuGlyph: gpuGlyph, normalizedHex: normalizedHex, hueToHex: hueToHex, hexToHue: hexToHue,
   saturation: saturation, curveFromFirmware: curveFromFirmware, enforceMonotonic: enforceMonotonic,
   curveToArgument: curveToArgument, formatRpm: formatRpm, formatTemp: formatTemp,
-  formatWatts: formatWatts, machineTitle: machineTitle, autoRefreshRate: autoRefreshRate
+  formatWatts: formatWatts, machineTitle: machineTitle, autoRefreshRate: autoRefreshRate,
+  runtimeHours: runtimeHours, formatHours: formatHours, formatGhz: formatGhz, formatMemory: formatMemory, budgetRows: budgetRows,
+  dgpuBatteryCost: dgpuBatteryCost, rangeOf: rangeOf
 }
