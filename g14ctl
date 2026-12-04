@@ -1,80 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Allowlisted ASUS controller used by the G14 Controls Omarchy plugin.
-# It talks to asusd through asusctl; no administrative access is requested here.
+# g14ctl — the allowlisted controller behind the G14 Controls Omarchy plugin.
+#
+# Everything goes through the supported asusd/asusctl stack (or Hyprland for
+# the display), with the logged-in user's permissions. The one exception is
+# `cpu-ceiling reset`, which asks first and uses sudo in a terminal. Nothing
+# here ever wakes the discrete GPU: status
+# and telemetry read sysfs, and the NVIDIA tools are only consulted when the
+# dGPU is already awake.
 
-notify() {
-  if command -v omarchy-notification-send >/dev/null 2>&1; then
-    omarchy-notification-send -g  "G14" "$*" >/dev/null 2>&1 || true
-  elif command -v notify-send >/dev/null 2>&1; then
-    notify-send "G14" "$*" >/dev/null 2>&1 || true
-  fi
-}
-
-# Profile cycling can be triggered quickly from the hardware key.  Keep one
-# notification per login session and replace its contents on every change.
-# Never use a shared directory such as /tmp for this state: the path is written
-# after a notification change and must not be vulnerable to symlink redirection.
-profile_notification_state_dir="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}}/ayumad.g14-controls"
-profile_notification_file="$profile_notification_state_dir/g14ctl-profile-notification-${UID}"
-
-write_profile_notification_id() {
-  local temporary
-
-  [[ -d "$profile_notification_state_dir" ]] \
-    || mkdir -p -- "$profile_notification_state_dir" \
-    || return 1
-  [[ ! -L "$profile_notification_state_dir" && -O "$profile_notification_state_dir" ]] \
-    || return 1
-  chmod 700 -- "$profile_notification_state_dir" || return 1
-
-  # Create a uniquely named file, then rename it into place.  The directory
-  # is private to this user, and rename replaces (rather than follows) a
-  # pre-existing symlink at the destination.
-  temporary=$(mktemp -- "$profile_notification_state_dir/.g14ctl-profile-notification.XXXXXX") \
-    || return 1
-  if ! (umask 077; printf '%s\n' "$1" > "$temporary"); then
-    rm -f -- "$temporary"
-    return 1
-  fi
-  if ! mv -f -- "$temporary" "$profile_notification_file"; then
-    rm -f -- "$temporary"
-    return 1
-  fi
-}
-
-notify_profile() {
-  local replace_id="" notification_id=""
-  [[ -r "$profile_notification_file" ]] && read -r replace_id < "$profile_notification_file" || true
-
-  if command -v omarchy-notification-send >/dev/null 2>&1; then
-    if [[ "$replace_id" =~ ^[1-9][0-9]*$ ]]; then
-      notification_id=$(omarchy-notification-send -g  "G14" "$*" -r "$replace_id" -p 2>/dev/null || true)
-    else
-      notification_id=$(omarchy-notification-send -g  "G14" "$*" -p 2>/dev/null || true)
-    fi
-  elif command -v notify-send >/dev/null 2>&1; then
-    if [[ "$replace_id" =~ ^[1-9][0-9]*$ ]]; then
-      notification_id=$(notify-send -p -r "$replace_id" "G14" "$*" 2>/dev/null || true)
-    else
-      notification_id=$(notify-send -p "G14" "$*" 2>/dev/null || true)
-    fi
-  fi
-
-  if [[ "$notification_id" =~ ^[1-9][0-9]*$ ]]; then
-    write_profile_notification_id "$notification_id" 2>/dev/null || true
-  else
-    notify "$@"
-  fi
-}
-
-refresh_profile_widget() {
-  local profile="${1:-}"
-  command -v omarchy-shell >/dev/null 2>&1 \
-    && omarchy-shell -q ayumad.g14-controls profileChanged "$profile" >/dev/null 2>&1 \
-    || true
-}
+readonly plugin_id="ayumad.g14-controls"
 
 die() {
   printf 'g14ctl: %s\n' "$*" >&2
@@ -83,12 +19,33 @@ die() {
 
 asusctl_bin="${ASUSCTL_BIN:-$(command -v asusctl || true)}"
 [[ -x "$asusctl_bin" ]] || die "asusctl is not installed or not on PATH"
-command -v jq >/dev/null 2>&1 || die "jq is required for status output"
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# asusctl exits 0 even when asusd refuses a request and prints the D-Bus error
+# (followed by a system summary) on stdout. Turn that into a real failure with
+# just the reason, so the panel can show it.
+asus() {
+  local output status=0
+  output=$("$asusctl_bin" "$@" 2>&1) || status=$?
+  output=$(grep -v 'Multiple asusd interfaces' <<< "$output" || true)
+  if ((status != 0)) || grep -q '^Error:' <<< "$output"; then
+    local reason
+    reason=$(sed -n 's/^Error:[[:space:]]*//p' <<< "$output" | head -n1 | sed -E 's/^org\.freedesktop\.DBus\.Error\.[A-Za-z]+:[[:space:]]*//')
+    printf 'g14ctl: %s\n' "${reason:-asusctl $1 failed}" >&2
+    return 1
+  fi
+  printf '%s\n' "$output"
+}
 
 plugin_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-aura_lock_state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/ayumad.g14-controls"
-aura_lock_file="$aura_lock_state_dir/keyboard-lighting.lock"
-gpu_pending_file="$aura_lock_state_dir/gpu-mode.pending"
+state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/$plugin_id"
+cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/$plugin_id"
+runtime_dir="${XDG_RUNTIME_DIR:-$state_dir}/$plugin_id"
+aura_lock_file="$state_dir/keyboard-lighting.lock"
+gpu_pending_file="$state_dir/gpu-mode.pending"
+gpu_names_file="$cache_dir/gpu-names"
+learned_file="$state_dir/learned"
+notification_file="$runtime_dir/notification-id"
 aura_lock_hook="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/hooks/theme-set.d/ayumad-g14-controls"
 aura_lock_hook_template="$plugin_dir/theme-set-hook"
 hypr_config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/hypr"
@@ -97,589 +54,1147 @@ g14ctl_wrapper_dir="${HOME}/.local/bin"
 g14ctl_wrapper="$g14ctl_wrapper_dir/g14ctl"
 hotkey_block_start="-- BEGIN ayumad.g14-controls hotkeys"
 hotkey_block_end="-- END ayumad.g14-controls hotkeys"
+armoury_dir="/sys/class/firmware-attributes/asus-armoury/attributes"
+asusd_config="/etc/asusd/asusd.ron"
+slash_config="/etc/asusd/slash.ron"
 
-read_value() {
-  local path="$1"
+readonly aura_mode_ids="static breathe rainbow-cycle rainbow-wave pulse stars rain highlight laser ripple comet flash"
+readonly slash_mode_ids="Static Bounce Slash Loading BitStream Transmission Flow Flux Phantom Spectrum Hazard Interfacing Ramp GameOver Start Buzzer"
+
+# ---------------------------------------------------------------- utilities
+
+read_file() {
+  local path="$1" fallback="${2:-}"
+  local value=""
   if [[ -r "$path" ]]; then
-    tr -d '[:space:]' < "$path"
+    { IFS= read -r -d '' value < "$path"; } 2>/dev/null || [[ -n "$value" ]] || { printf '%s' "$fallback"; return 0; }
+    printf '%s' "${value//$'\n'/}"
   else
-    printf '?'
+    printf '%s' "$fallback"
   fi
 }
 
-sysfs_value() {
-  local name="$1" path
-  for path in \
-    "/sys/devices/platform/asus-nb-wmi/$name" \
-    "/sys/devices/platform/asus-wmi/$name"; do
-    if [[ -r "$path" ]]; then
-      tr -d '[:space:]' < "$path"
-      return
-    fi
-  done
-  printf '?'
+private_dir() {
+  local dir="$1"
+  [[ -d "$dir" ]] || mkdir -p -- "$dir"
+  [[ ! -L "$dir" && -O "$dir" ]] || die "refusing to use $dir"
+  chmod 700 -- "$dir"
 }
 
-gpu_mode() {
-  local disabled mux
-  disabled=$(sysfs_value dgpu_disable)
-  mux=$(sysfs_value gpu_mux_mode)
-  if [[ "$disabled" == 1 ]]; then
-    printf 'integrated'
-  elif [[ "$mux" == 0 ]]; then
-    printf 'ultimate'
-  elif [[ "$mux" == 1 ]]; then
-    printf 'hybrid'
-  else
-    printf 'unknown'
+# Write a file atomically inside a private directory: a unique temporary file
+# renamed into place never follows a symlink planted at the destination.
+write_private() {
+  local path="$1" content="$2" temporary
+  private_dir "$(dirname -- "$path")"
+  temporary=$(mktemp -- "$(dirname -- "$path")/.g14ctl.XXXXXX")
+  if ! (umask 077; printf '%s\n' "$content" > "$temporary"); then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  mv -f -- "$temporary" "$path"
+}
+
+is_uint() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+is_hex() { [[ "${1:-}" =~ ^[0-9A-Fa-f]{6}$ ]]; }
+
+# One replaceable notification per login session, so a hardware key that
+# cycles a setting quickly updates a single toast instead of stacking them.
+notify() {
+  local body="$*" replace_id="" new_id=""
+  [[ -r "$notification_file" ]] && read -r replace_id < "$notification_file" || true
+  [[ "$replace_id" =~ ^[1-9][0-9]*$ ]] || replace_id=""
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    new_id=$(omarchy-notification-send --app-name "G14 Controls" -g $'\uf2db' "G14" "$body" ${replace_id:+-r "$replace_id"} -p 2>/dev/null || true)
+  elif command -v notify-send >/dev/null 2>&1; then
+    new_id=$(notify-send -p ${replace_id:+-r "$replace_id"} "G14" "$body" 2>/dev/null || true)
+  fi
+  if [[ "$new_id" =~ ^[1-9][0-9]*$ ]]; then
+    write_private "$notification_file" "$new_id" 2>/dev/null || true
   fi
 }
 
-gpu_pending_mode() {
-  local requested="" current
-  [[ -r "$gpu_pending_file" ]] || { printf ''; return 0; }
-  IFS= read -r requested < "$gpu_pending_file" || true
-  case "$requested" in
-    integrated|hybrid|ultimate) ;;
-    *) printf ''; return 0 ;;
-  esac
-
-  # asusd applies GPU attributes during shutdown/boot. Once the running state
-  # matches the saved request, the marker has done its job.
-  current=$(gpu_mode)
-  if [[ "$requested" == "$current" ]]; then
-    rm -f -- "$gpu_pending_file"
-    return
-  fi
-  printf '%s' "$requested"
-}
-
-write_gpu_pending() {
-  local requested="$1" temporary
-  mkdir -p "$aura_lock_state_dir"
-  temporary=$(mktemp "$aura_lock_state_dir/.gpu-mode.XXXXXX")
-  (umask 077; printf '%s\n' "$requested" > "$temporary")
-  mv -f "$temporary" "$gpu_pending_file"
-}
-
-profile_name() {
-  "$asusctl_bin" profile get 2>/dev/null \
-    | sed -n 's/^Active profile:[[:space:]]*//p' \
-    | head -n1 \
+refresh_widget() {
+  command -v omarchy-shell >/dev/null 2>&1 \
+    && omarchy-shell -q "$plugin_id" refresh >/dev/null 2>&1 \
     || true
 }
 
-adaptive_profile_enabled() {
-  local output ac_profile battery_profile
-  output=$("$asusctl_bin" profile get 2>/dev/null || true)
-  ac_profile=$(printf '%s\n' "$output" | sed -n 's/^AC profile[[:space:]]*//p' | head -n1)
-  battery_profile=$(printf '%s\n' "$output" | sed -n 's/^Battery profile[[:space:]]*//p' | head -n1)
-  [[ "$ac_profile" == "Balanced" && "$battery_profile" == "Quiet" ]] && printf 'true' || printf 'false'
+attr_value() { read_file "$armoury_dir/$1/current_value"; }
+attr_meta() {
+  local name="$1" field="$2"
+  read_file "$armoury_dir/$name/$field"
 }
+attr_exists() { [[ -r "$armoury_dir/$1/current_value" ]]; }
 
-set_fixed_profile() {
-  local profile="$1"
-  # Adaptive is represented by the AC/Battery pair Balanced/Quiet. A fixed
-  # profile must replace both assignments, otherwise the next status refresh
-  # will continue reporting Adaptive even after changing the active profile.
-  "$asusctl_bin" profile set --ac "$profile"
-  "$asusctl_bin" profile set --battery "$profile"
-  "$asusctl_bin" profile set "$profile"
-}
-
-keyboard_level() {
-  local output level
-  output=$("$asusctl_bin" leds get 2>/dev/null || true)
-  level=$(printf '%s\n' "$output" | sed -n 's/.*brightness:[[:space:]]*//Ip' | tail -n1)
-  if [[ -n "$level" ]]; then
-    printf '%s' "$level"
-  else
-    printf '%s\n' "$output" | tail -n1 | sed -n 's/.*:[[:space:]]*//p' | sed 's/[[:space:]]*$//'
-  fi
-}
-
-aura_config() {
-  local path
-  for path in /etc/asusd/aura_*.ron; do
-    if [[ -r "$path" ]]; then
-      printf '%s' "$path"
-      return
-    fi
+on_battery() {
+  local supply
+  for supply in /sys/class/power_supply/*; do
+    [[ "$(read_file "$supply/type")" == Mains ]] || continue
+    [[ "$(read_file "$supply/online")" == 1 ]] && return 1
   done
-  printf '?'
+  return 0
 }
 
-aura_mode_name() {
-  local config mode
-  config=$(aura_config)
-  [[ -r "$config" ]] || { printf 'static'; return; }
-  mode=$(sed -n 's/.*current_mode:[[:space:]]*\([A-Za-z0-9_]*\),.*/\1/p' "$config" | head -n1)
-  case "$mode" in
-    Static) printf 'static' ;;
-    Breathe) printf 'breathe' ;;
-    RainbowCycle) printf 'rainbow-cycle' ;;
-    RainbowWave) printf 'rainbow-wave' ;;
-    Pulse) printf 'pulse' ;;
-    *) printf 'static' ;;
+battery_dir() {
+  local supply
+  for supply in /sys/class/power_supply/BAT*; do
+    [[ -d "$supply" ]] && { printf '%s' "$supply"; return; }
+  done
+}
+
+# ------------------------------------------------------------------ profiles
+
+profile_state() {
+  # Prints: active ac battery
+  "$asusctl_bin" profile get 2>/dev/null | awk '
+    /^Active profile:/ { active = $NF }
+    /^AC profile/ { ac = $NF }
+    /^Battery profile/ { bat = $NF }
+    END { printf "%s %s %s\n", active, ac, bat }
+  '
+}
+
+canonical_profile() {
+  case "${1,,}" in
+    quiet|silent|power-saver) printf 'Quiet' ;;
+    balanced) printf 'Balanced' ;;
+    performance|turbo) printf 'Performance' ;;
+    *) return 1 ;;
   esac
 }
 
-aura_color() {
-  local config mode block r g b
-  config=$(aura_config)
-  [[ -r "$config" ]] || { printf 'ff2244'; return; }
-  mode=$(sed -n 's/.*current_mode:[[:space:]]*\([A-Za-z0-9_]*\),.*/\1/p' "$config" | head -n1)
-  [[ -n "$mode" ]] || { printf 'ff2244'; return; }
-  block=$(awk -v mode="$mode" '
-    $0 ~ "^[[:space:]]*" mode ":[[:space:]]*\\(" { inside=1; next }
-    inside && /colour1:[[:space:]]*\(/ { colour=1; next }
-    colour && /colour2:[[:space:]]*\(/ { exit }
-    colour { print }
-  ' "$config")
-  r=$(printf '%s\n' "$block" | sed -n 's/.*r:[[:space:]]*\([0-9][0-9]*\),.*/\1/p' | head -n1)
-  g=$(printf '%s\n' "$block" | sed -n 's/.*g:[[:space:]]*\([0-9][0-9]*\),.*/\1/p' | head -n1)
-  b=$(printf '%s\n' "$block" | sed -n 's/.*b:[[:space:]]*\([0-9][0-9]*\),.*/\1/p' | head -n1)
-  if [[ "$r" =~ ^[0-9]+$ && "$g" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] \
-    && ((r <= 255 && g <= 255 && b <= 255)); then
-    printf '%02x%02x%02x' "$r" "$g" "$b"
+ppd_profile() {
+  case "$1" in
+    Quiet) printf 'power-saver' ;;
+    Balanced) printf 'balanced' ;;
+    Performance) printf 'performance' ;;
+  esac
+}
+
+# The Omarchy shell restores its own saved AC/battery profile through
+# power-profiles-daemon whenever the power source changes, while asusd applies
+# its own pair. Keep both in step so they never fight after a plug/unplug.
+sync_omarchy_profiles() {
+  local ac="$1" battery="$2" current_source
+  command -v omarchy-powerprofiles-set >/dev/null 2>&1 || return 0
+  on_battery && current_source=battery || current_source=ac
+  if [[ "$current_source" == battery ]]; then
+    omarchy-powerprofiles-set ac "$(ppd_profile "$ac")" >/dev/null 2>&1 || true
+    omarchy-powerprofiles-set battery "$(ppd_profile "$battery")" >/dev/null 2>&1 || true
   else
-    printf 'ff2244'
+    omarchy-powerprofiles-set battery "$(ppd_profile "$battery")" >/dev/null 2>&1 || true
+    omarchy-powerprofiles-set ac "$(ppd_profile "$ac")" >/dev/null 2>&1 || true
   fi
 }
 
-aura_lock_values() {
-  local mode colour
-  [[ -r "$aura_lock_file" ]] || return 1
-  mode=$(sed -n 's/^mode=//p' "$aura_lock_file" | head -n1)
-  colour=$(sed -n 's/^colour=//p' "$aura_lock_file" | head -n1)
-  [[ "$mode" =~ ^(static|breathe|rainbow-cycle|rainbow-wave|pulse)$ ]] || return 1
-  [[ "$colour" =~ ^[0-9A-Fa-f]{6}$ ]] || return 1
-  printf '%s %s\n' "$mode" "${colour,,}"
+apply_profile_pair() {
+  local ac="$1" battery="$2" current
+  asus profile set --ac "$ac" >/dev/null
+  asus profile set --battery "$battery" >/dev/null
+  on_battery && current="$battery" || current="$ac"
+  asus profile set "$current" >/dev/null
+  sync_omarchy_profiles "$ac" "$battery"
+  printf '%s' "$current"
 }
 
-aura_lock_enabled() {
-  aura_lock_values >/dev/null
-}
-
-write_aura_lock() {
-  local mode="${1:-}" colour="${2:-}"
-  [[ "$mode" =~ ^(static|breathe|rainbow-cycle|rainbow-wave|pulse)$ ]] || die "unsupported Aura mode for color lock"
-  [[ "$colour" =~ ^[0-9A-Fa-f]{6}$ ]] || die "invalid Aura color for color lock"
-  mkdir -p "$aura_lock_state_dir"
-  (umask 077; printf 'mode=%s\ncolour=%s\n' "$mode" "${colour,,}" > "$aura_lock_file")
-}
-
-install_aura_lock_hook() {
-  [[ -x "$aura_lock_hook_template" ]] || die "keyboard-color lock hook is unavailable"
-  install -Dm700 "$aura_lock_hook_template" "$aura_lock_hook"
-}
-
-apply_aura_effect() {
-  local mode="${1:-}" colour="${2:-}"
-  case "$mode" in
-    static) "$asusctl_bin" aura effect static --colour "$colour" ;;
-    breathe) "$asusctl_bin" aura effect breathe --colour "$colour" --colour2 000000 --speed med ;;
-    rainbow-cycle) "$asusctl_bin" aura effect rainbow-cycle --speed med ;;
-    rainbow-wave) "$asusctl_bin" aura effect rainbow-wave --direction right --speed med ;;
-    pulse) "$asusctl_bin" aura effect pulse --colour "$colour" ;;
-    *) die "aura mode must be static, breathe, rainbow-cycle, rainbow-wave, or pulse" ;;
+set_profile() {
+  local requested="${1:-}" ac battery active current
+  case "$requested" in
+    next|prev)
+      read -r active ac battery < <(profile_state)
+      local order=(Quiet Balanced Performance) index=1 i
+      for i in 0 1 2; do [[ "${order[$i]}" == "$active" ]] && index=$i; done
+      if [[ "$requested" == next ]]; then index=$(((index + 1) % 3)); else index=$(((index + 2) % 3)); fi
+      current=$(apply_profile_pair "${order[$index]}" "${order[$index]}")
+      notify "Profile · $current"
+      ;;
+    auto)
+      ac=$(canonical_profile "${2:-performance}") || die "auto needs an AC profile"
+      battery=$(canonical_profile "${3:-quiet}") || die "auto needs a battery profile"
+      current=$(apply_profile_pair "$ac" "$battery")
+      notify "Auto profile · AC $ac / battery $battery"
+      ;;
+    *)
+      current=$(canonical_profile "$requested") || die "profile must be quiet, balanced, performance, next, prev or auto AC BATTERY"
+      apply_profile_pair "$current" "$current" >/dev/null
+      notify "Profile · $current"
+      ;;
   esac
+  refresh_widget
 }
 
-set_aura_lock() {
-  local action="${1:-}" mode colour
-  case "$action" in
+# Profile tuning (custom PPT / GPU limits) is stored by asusd per profile and
+# power source. Report whether the active combination has it enabled.
+tuning_enabled() {
+  local profile="$1" table
+  on_battery && table=dc_profile_tunings || table=ac_profile_tunings
+  awk -v table="$table" -v profile="$profile" '
+    $0 ~ "^[[:space:]]*" table ":" { inside = 1; next }
+    inside && /^[[:space:]]*[a-z_]+_profile_tunings:|^[[:space:]]*armoury_settings:/ { exit }
+    inside && $0 ~ "^[[:space:]]*" profile ":" { seek = 1; next }
+    seek && /enabled:/ { print ($0 ~ /true/) ? "true" : "false"; found = 1; exit }
+    END { if (!found) print "false" }
+  ' "$asusd_config" 2>/dev/null || printf 'false'
+}
+
+set_tuning() {
+  local active
+  case "${1:-}" in
     on)
-      mode=$(aura_mode_name)
-      colour=$(aura_color)
-      write_aura_lock "$mode" "$colour"
-      install_aura_lock_hook
-      notify "Keyboard color lock: on"
+      # asusd only accepts custom limits alongside a custom fan curve, which
+      # keeps lowered limits from running with a curve tuned for the stock
+      # ones. Turn the profile's curves on (unchanged) first.
+      read -r active _ _ < <(profile_state)
+      asus fan-curve --mod-profile "${active,,}" --enable-fan-curves true >/dev/null
+      asus profile tuning true >/dev/null
       ;;
-    off)
-      rm -f -- "$aura_lock_file" "$aura_lock_hook"
-      notify "Keyboard color lock: off"
-      ;;
-    apply)
-      read -r mode colour < <(aura_lock_values) || return 0
-      apply_aura_effect "$mode" "$colour"
-      ;;
-    *) die "aura-lock must be on, off, or apply" ;;
+    off) asus profile tuning false >/dev/null ;;
+    *) die "tuning must be on or off" ;;
   esac
+  notify "Custom power limits · ${1}"
+  refresh_widget
 }
 
-slash_mode_name() {
-  local mode
-  mode=$(sed -n 's/.*display_mode:[[:space:]]*\([A-Za-z0-9_]*\),.*/\1/p' /etc/asusd/slash.ron 2>/dev/null | head -n1)
-  printf '%s' "${mode:-Bounce}"
+readonly ppt_names="ppt_pl1_spl ppt_pl2_sppt ppt_pl3_fppt nv_dynamic_boost nv_temp_target nv_tgp"
+
+set_ppt() {
+  local name="${1:-}" value="${2:-}" min max
+  [[ " $ppt_names " == *" $name "* ]] || die "unsupported limit: $name"
+  attr_exists "$name" || die "$name is not supported on this laptop"
+  if [[ "$value" == default ]]; then
+    value=$(attr_meta "$name" default_value)
+  fi
+  is_uint "$value" || die "limit value must be a number"
+  min=$(attr_meta "$name" min_value); max=$(attr_meta "$name" max_value)
+  if is_uint "$min" && is_uint "$max"; then
+    ((value >= min && value <= max)) || die "$name must be between $min and $max"
+  fi
+  asus armoury set "$name" "$value" >/dev/null
+  refresh_widget
 }
 
-slash_brightness() {
-  local brightness
-  brightness=$(sed -n 's/.*brightness:[[:space:]]*\([0-9][0-9]*\),.*/\1/p' /etc/asusd/slash.ron 2>/dev/null | head -n1)
-  printf '%s' "${brightness:-255}"
+reset_ppt() {
+  local name default
+  for name in $ppt_names; do
+    attr_exists "$name" || continue
+    default=$(attr_meta "$name" default_value)
+    is_uint "$default" || continue
+    [[ "$(attr_value "$name")" == "$default" ]] && continue
+    asus armoury set "$name" "$default" >/dev/null || true
+  done
+  notify "Power limits · defaults"
+  refresh_widget
 }
 
-slash_enabled() {
-  local enabled
-  enabled=$(sed -n 's/.*enabled:[[:space:]]*\(true\|false\),.*/\1/p' /etc/asusd/slash.ron 2>/dev/null | head -n1)
-  printf '%s' "${enabled:-unknown}"
+limits_json() {
+  local name out="[]" current min max default
+  for name in $ppt_names; do
+    attr_exists "$name" || continue
+    current=$(attr_value "$name"); min=$(attr_meta "$name" min_value)
+    max=$(attr_meta "$name" max_value); default=$(attr_meta "$name" default_value)
+    is_uint "$current" && is_uint "$min" && is_uint "$max" || continue
+    ((max > min)) || continue
+    out=$(jq -c --arg n "$name" --argjson c "$current" --argjson lo "$min" --argjson hi "$max" \
+      --argjson d "${default:-$current}" '. + [{name:$n,value:$c,min:$lo,max:$hi,default:$d}]' <<< "$out")
+  done
+  printf '%s' "$out"
+}
+
+# ---------------------------------------------------------------- fan curves
+
+fans_json() {
+  local profile
+  profile=$(canonical_profile "${1:-}") || read -r profile _ _ < <(profile_state)
+  asus fan-curve --mod-profile "${profile,,}" 2>/dev/null | awk -v profile="$profile" '
+    function list(s) { sub(/^[^(]*\(/, "", s); sub(/\).*$/, "", s); gsub(/[^0-9,]/, "", s); return "[" s "]" }
+    /fan:/ { fan = $2; gsub(/[^A-Za-z]/, "", fan) }
+    /pwm:/ { pwm = list($0) }
+    /temp:/ { temp = list($0) }
+    /enabled:/ {
+      enabled = ($0 ~ /true/) ? "true" : "false"
+      out = out (n++ ? "," : "") "{\"fan\":\"" tolower(fan) "\",\"pwm\":" pwm ",\"temp\":" temp ",\"enabled\":" enabled "}"
+    }
+    END { printf "{\"profile\":\"%s\",\"fans\":[%s]}\n", profile, out }
+  '
+}
+
+set_fan_curve() {
+  local profile="${1:-}" fan="${2:-}" data="${3:-}" point count=0
+  profile=$(canonical_profile "$profile") || die "fan curve needs a profile"
+  [[ "$fan" =~ ^(cpu|gpu|mid)$ ]] || die "fan must be cpu, gpu or mid"
+  IFS=, read -ra points <<< "$data"
+  for point in "${points[@]}"; do
+    [[ "$point" =~ ^([0-9]{1,3})c:([0-9]{1,3})%$ ]] || die "curve points look like 40c:20%"
+    ((BASH_REMATCH[1] <= 110 && BASH_REMATCH[2] <= 100)) || die "curve point out of range: $point"
+    count=$((count + 1))
+  done
+  ((count == 8)) || die "a fan curve has exactly eight points"
+  asus fan-curve --mod-profile "${profile,,}" --fan "$fan" --data "$data" >/dev/null
+  asus fan-curve --mod-profile "${profile,,}" --enable-fan-curve true --fan "$fan" >/dev/null
+  refresh_widget
+}
+
+set_fans_enabled() {
+  local profile="${1:-}" state="${2:-}"
+  profile=$(canonical_profile "$profile") || die "fans needs a profile"
+  [[ "$state" =~ ^(true|false)$ ]] || die "fans enable must be true or false"
+  asus fan-curve --mod-profile "${profile,,}" --enable-fan-curves "$state" >/dev/null
+  notify "Custom fan curves · $([[ "$state" == true ]] && echo on || echo off)"
+  refresh_widget
+}
+
+reset_fans() {
+  local profile="${1:-}" active
+  profile=$(canonical_profile "$profile") || die "fans reset needs a profile"
+  read -r active _ _ < <(profile_state)
+  [[ "$active" == "$profile" ]] || die "switch to $profile before resetting its fan curves"
+  asus fan-curve --default >/dev/null
+  asus fan-curve --mod-profile "${profile,,}" --enable-fan-curves false >/dev/null || true
+  notify "Fan curves · $profile defaults"
+  refresh_widget
+}
+
+# ------------------------------------------------------------------- graphics
+
+pci_gpu_slots() {
+  # Prints "slot vendor boot_vga" for each display controller.
+  local device class
+  for device in /sys/bus/pci/devices/*; do
+    class=$(read_file "$device/class")
+    [[ "$class" == 0x03* ]] || continue
+    printf '%s %s %s\n' "$(basename "$device")" "$(read_file "$device/vendor")" "$(read_file "$device/boot_vga" "?")"
+  done
 }
 
 dgpu_slot() {
-  local device class boot vendor
-  for device in /sys/bus/pci/devices/*; do
-    [[ -r "$device/class" ]] || continue
-    class=$(tr -d '[:space:]' < "$device/class")
-    [[ "$class" == 0x03* ]] || continue
-    boot=$(read_value "$device/boot_vga")
-    if [[ "$boot" == 0 ]]; then
-      basename "$device"
-      return
-    fi
-  done
-
-  # ASUS ROG laptops with an NVIDIA dGPU retain the PCI function even when
-  # it is runtime-suspended, so prefer it as a useful fallback.
-  for device in /sys/bus/pci/devices/*; do
-    [[ -r "$device/vendor" && -r "$device/class" ]] || continue
-    vendor=$(tr -d '[:space:]' < "$device/vendor")
-    class=$(tr -d '[:space:]' < "$device/class")
-    if [[ "$vendor" == 0x10de && "$class" == 0x03* ]]; then
-      basename "$device"
-      return
-    fi
-  done
+  local slot vendor boot
+  while read -r slot vendor boot; do
+    [[ "$vendor" == 0x10de ]] && { printf '%s' "$slot"; return; }
+  done < <(pci_gpu_slots)
+  while read -r slot vendor boot; do
+    [[ "$boot" == 0 ]] && { printf '%s' "$slot"; return; }
+  done < <(pci_gpu_slots)
 }
 
-vulkan_gpu_name() {
-  local wanted="$1" vulkaninfo_bin name
-  vulkaninfo_bin="${VULKANINFO_BIN:-$(command -v vulkaninfo || true)}"
-  [[ -x "$vulkaninfo_bin" ]] || return 1
-
-  name=$("$vulkaninfo_bin" --summary 2>/dev/null | awk -v wanted="$wanted" '
-    function emit() {
-      if (!found && type == wanted && name != "") {
-        print name
-        found = 1
-        exit
-      }
-    }
-    /^GPU[0-9]+:$/ {
-      if (seen) emit()
-      seen = 1
-      type = ""
-      name = ""
-      next
-    }
-    seen && /^[[:space:]]*deviceType[[:space:]]*=/ {
-      type = $0
-      sub(/^[^=]*=[[:space:]]*/, "", type)
-      next
-    }
-    seen && /^[[:space:]]*deviceName[[:space:]]*=/ {
-      name = $0
-      sub(/^[^=]*=[[:space:]]*/, "", name)
-      next
-    }
-    END { if (seen && !found) emit() }
-  ' || true)
-  [[ -n "$name" ]] || return 1
-  printf '%s' "$name" | sed -E 's/[[:space:]]+\((RADV|ANV|LLVM|Mesa)[^)]*\)$//'
-}
-
-gpu_name_for_slot() {
-  local slot="$1" name
-  [[ -n "$slot" ]] || return 1
-  command -v lspci >/dev/null 2>&1 || return 1
-  name=$(lspci -Dmmnn -s "$slot" 2>/dev/null | awk -F '"' '
-    /"VGA compatible controller|3D controller|Display controller/ {
-      model = $6
-      sub(/[[:space:]]+\[[[:xdigit:]]+\]$/, "", model)
-      if (match(model, /\[[^]]+\]/))
-        print substr(model, RSTART + 1, RLENGTH - 2)
-      else {
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", model)
-        print model
-      }
-      exit
-    }
-  ')
-  [[ -n "$name" ]] || return 1
-  printf '%s' "$name"
+igpu_slot() {
+  local slot vendor boot dgpu
+  dgpu=$(dgpu_slot)
+  while read -r slot vendor boot; do
+    [[ "$slot" != "$dgpu" ]] && { printf '%s' "$slot"; return; }
+  done < <(pci_gpu_slots)
 }
 
 short_gpu_name() {
   printf '%s' "$*" | sed -E \
     -e 's/^Advanced Micro Devices, Inc\. \[AMD\/ATI\][[:space:]]*//' \
-    -e 's/^Advanced Micro Devices, Inc\.[[:space:]]*//' \
-    -e 's/^AMD\/ATI[[:space:]]*//' \
-    -e 's/^AMD[[:space:]]+//' \
-    -e 's/^NVIDIA Corporation[[:space:]]*//' \
-    -e 's/^NVIDIA[[:space:]]+//' \
+    -e 's/^(AMD\/ATI|AMD|NVIDIA Corporation|NVIDIA|Intel\(R\)|Intel)[[:space:]]+//' \
     -e 's/^GeForce[[:space:]]+//' \
-    -e 's/^Intel\(R\)\?[[:space:]]*//' \
-    -e 's/[[:space:]]+Laptop GPU$/ Mobile/' \
+    -e 's/[[:space:]]+\((RADV|ANV|LLVM|Mesa|NVK)[^)]*\)$//' \
+    -e 's/[[:space:]]+Laptop GPU$//' \
     -e 's/[[:space:]]+Graphics$//' \
-    -e 's/[[:space:]]+/ /g' \
-    -e 's/^ //' \
-    -e 's/ $//'
+    -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//'
 }
 
-dgpu_name() {
-  local slot name
-  name=$(vulkan_gpu_name PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || true)
-  if [[ -n "$name" ]]; then
-    printf '%s' "$name"
-    return
-  fi
-  slot=$(dgpu_slot || true)
-  name=$(gpu_name_for_slot "$slot" || true)
-  printf '%s' "${name:-Discrete GPU}"
+lspci_name() {
+  local slot="$1" name
+  [[ -n "$slot" ]] && command -v lspci >/dev/null 2>&1 || return 1
+  name=$(lspci -Dmm -s "$slot" 2>/dev/null | awk -F '"' '{ m = $6; if (match(m, /\[[^]]+\]/)) print substr(m, RSTART + 1, RLENGTH - 2); else print m; exit }')
+  [[ -n "$name" ]] && printf '%s' "$name"
 }
 
-igpu_slot() {
-  local dgpu device class boot vendor
-  dgpu=$(dgpu_slot || true)
-
-  # The integrated adapter is normally the boot VGA device. Do not select
-  # the dGPU even when firmware leaves boot_vga unset on the iGPU.
-  for device in /sys/bus/pci/devices/*; do
-    [[ -r "$device/class" ]] || continue
-    class=$(tr -d '[:space:]' < "$device/class")
-    [[ "$class" == 0x03* ]] || continue
-    [[ "$(basename "$device")" != "$dgpu" ]] || continue
-    boot=$(read_value "$device/boot_vga")
-    if [[ "$boot" == 1 ]]; then
-      basename "$device"
-      return
-    fi
-  done
-
-  # Some ASUS AMD iGPUs do not expose boot_vga. Prefer a non-NVIDIA graphics
-  # adapter, which is the integrated Radeon on supported G14 configurations.
-  for device in /sys/bus/pci/devices/*; do
-    [[ -r "$device/vendor" && -r "$device/class" ]] || continue
-    class=$(tr -d '[:space:]' < "$device/class")
-    vendor=$(tr -d '[:space:]' < "$device/vendor")
-    [[ "$class" == 0x03* && "$vendor" != 0x10de ]] || continue
-    [[ "$(basename "$device")" != "$dgpu" ]] || continue
-    basename "$device"
-    return
-  done
-}
-
-igpu_name() {
-  local slot name
-  name=$(vulkan_gpu_name PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || true)
-  if [[ -n "$name" ]]; then
-    printf '%s' "$name"
-    return
-  fi
-  slot=$(igpu_slot || true)
-  name=$(gpu_name_for_slot "$slot" || true)
-  printf '%s' "${name:-Integrated GPU}"
-}
-
-gpu_name_for_mode() {
-  local mode="$1" integrated discrete
-  case "$mode" in
-    integrated)
-      igpu_name
-      ;;
-    ultimate)
-      dgpu_name
-      ;;
-    hybrid)
-      integrated=$(igpu_name)
-      discrete=$(dgpu_name)
-      if [[ "$integrated" == "Integrated GPU" ]]; then
-        printf '%s' "$discrete"
-      elif [[ "$discrete" == "Discrete GPU" ]]; then
-        printf '%s' "$integrated"
-      else
-        printf '%s + %s' "$integrated" "$discrete"
-      fi
-      ;;
-    *)
-      printf 'GPU'
-      ;;
+# The integrated Radeon 880M and 890M share one PCI ID, so lspci alone cannot
+# tell them apart. AMD's CPU model string can; this never touches the dGPU.
+amd_igpu_from_cpu() {
+  local cpu
+  cpu=$(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
+  case "$cpu" in
+    *"HX 375"*|*"HX 370"*) printf 'Radeon 890M' ;;
+    *"AI 9 365"*|*"AI 7 350"*|*"AI 7 PRO 360"*) printf 'Radeon 880M' ;;
+    *"AI 5 340"*) printf 'Radeon 840M' ;;
+    *"Max+ 395"*|*"Max 390"*) printf 'Radeon 8060S' ;;
+    *"Max 385"*) printf 'Radeon 8050S' ;;
+    *"8945HS"*|*"8845HS"*|*"8940HX"*|*"7940HS"*|*"7945HX"*) printf 'Radeon 780M' ;;
+    *) return 1 ;;
   esac
+}
+
+# NVIDIA's PCI database names the GPU family; its marketing name is stable for
+# a given machine, so it is resolved once and cached instead of polled.
+gpu_names() {
+  local igpu dgpu slot
+  if [[ -r "$gpu_names_file" ]]; then
+    cat "$gpu_names_file"
+    return
+  fi
+  igpu=$(amd_igpu_from_cpu || true)
+  if [[ -z "$igpu" ]]; then
+    slot=$(igpu_slot); igpu=$(short_gpu_name "$(lspci_name "$slot" || true)")
+  fi
+  slot=$(dgpu_slot); dgpu=$(short_gpu_name "$(lspci_name "$slot" || true)")
+  # A descriptive name like "GB205M [GeForce RTX 5070 Ti Mobile]" has already
+  # been reduced to its bracketed part above.
+  dgpu=${dgpu% Mobile}
+  igpu="${igpu:-Integrated GPU}"; dgpu="${dgpu:-Discrete GPU}"
+  write_private "$gpu_names_file" "$(printf '%s\n%s' "$igpu" "$dgpu")" 2>/dev/null || true
+  printf '%s\n%s\n' "$igpu" "$dgpu"
+}
+
+gpu_mode() {
+  local disabled mux
+  disabled=$(attr_value dgpu_disable)
+  mux=$(attr_value gpu_mux_mode)
+  if [[ "$disabled" == 1 ]]; then printf 'integrated'
+  elif [[ "$mux" == 0 ]]; then printf 'ultimate'
+  elif [[ "$mux" == 1 ]]; then printf 'hybrid'
+  else printf 'unknown'
+  fi
+}
+
+gpu_pending_mode() {
+  local requested=""
+  [[ -r "$gpu_pending_file" ]] || return 0
+  IFS= read -r requested < "$gpu_pending_file" || true
+  [[ "$requested" =~ ^(integrated|hybrid|ultimate)$ ]] || { rm -f -- "$gpu_pending_file"; return 0; }
+  # asusd applies GPU attributes over a reboot; once the running state matches
+  # the saved request, the marker has done its job.
+  if [[ "$requested" == "$(gpu_mode)" ]]; then
+    rm -f -- "$gpu_pending_file"
+    return 0
+  fi
+  printf '%s' "$requested"
+}
+
+set_graphics() {
+  local requested="${1:-}" disabled mux current
+  case "$requested" in
+    integrated|eco) requested=integrated; disabled=1; mux=1 ;;
+    hybrid|standard) requested=hybrid; disabled=0; mux=1 ;;
+    ultimate|discrete) requested=ultimate; disabled=0; mux=0 ;;
+    *) die "graphics must be integrated, hybrid or ultimate" ;;
+  esac
+  current=$(gpu_mode)
+  # Order matters: never ask the firmware for the MUX and dGPU-off together.
+  if [[ "$requested" == integrated ]]; then
+    [[ "$(attr_value gpu_mux_mode)" == "$mux" ]] || asus armoury set gpu_mux_mode "$mux" >/dev/null
+    asus armoury set dgpu_disable "$disabled" >/dev/null
+  else
+    [[ "$(attr_value dgpu_disable)" == "$disabled" ]] || asus armoury set dgpu_disable "$disabled" >/dev/null
+    asus armoury set gpu_mux_mode "$mux" >/dev/null
+  fi
+  if [[ "$requested" == "$current" && "$(gpu_mode)" == "$requested" ]]; then
+    rm -f -- "$gpu_pending_file"
+    notify "Graphics · $requested"
+  else
+    write_private "$gpu_pending_file" "$requested"
+    notify "Graphics · $requested after reboot"
+  fi
+  refresh_widget
 }
 
 dgpu_runtime() {
   local slot
-  slot=$(dgpu_slot || true)
-  [[ -n "$slot" ]] || { printf 'unknown'; return; }
-  read_value "/sys/bus/pci/devices/$slot/power/runtime_status"
+  slot=$(dgpu_slot)
+  [[ -n "$slot" ]] || { printf 'absent'; return; }
+  read_file "/sys/bus/pci/devices/$slot/power/runtime_status" unknown
 }
 
-status_json() {
-  local profile adaptive mode pending target disabled mux runtime dgpu_raw igpu_raw dgpu igpu gpu keyboard aura colour aura_locked slash brightness enabled
-  profile=$(profile_name)
-  adaptive=$(adaptive_profile_enabled)
-  mode=$(gpu_mode)
-  pending=$(gpu_pending_mode)
-  target="${pending:-$mode}"
-  disabled=$(sysfs_value dgpu_disable)
-  mux=$(sysfs_value gpu_mux_mode)
-  runtime=$(dgpu_runtime)
-  dgpu_raw=$(dgpu_name)
-  igpu_raw=$(igpu_name)
-  dgpu=$(short_gpu_name "$dgpu_raw")
-  igpu=$(short_gpu_name "$igpu_raw")
-  case "$target" in
-    integrated) gpu="$igpu" ;;
-    ultimate) gpu="$dgpu" ;;
-    hybrid)
-      if [[ "$igpu" == "Integrated GPU" ]]; then
-        gpu="$dgpu"
-      elif [[ "$dgpu" == "Discrete GPU" ]]; then
-        gpu="$igpu"
-      else
-        gpu="$igpu + $dgpu"
-      fi
-      ;;
-    *) gpu="GPU" ;;
-  esac
-  keyboard=$(keyboard_level)
-  aura=$(aura_mode_name)
-  colour=$(aura_color)
-  aura_locked=$(aura_lock_enabled && printf 'true' || printf 'false')
-  slash=$(slash_mode_name)
-  brightness=$(slash_brightness)
-  enabled=$(slash_enabled)
-  jq -cn \
-    --arg profile "$profile" \
-    --argjson adaptive "$adaptive" \
-    --arg mode "$mode" \
-    --arg gpu_pending "$pending" \
-    --arg gpu_target "$target" \
-    --arg disabled "$disabled" \
-    --arg mux "$mux" \
-    --arg runtime "$runtime" \
-    --arg dgpu "$dgpu" \
-    --arg igpu "$igpu" \
-    --arg gpu "$gpu" \
-    --arg keyboard "$keyboard" \
-    --arg aura_mode "$aura" \
-    --arg aura_color "$colour" \
-    --argjson aura_locked "$aura_locked" \
-    --arg slash_mode "$slash" \
-    --arg slash_brightness "$brightness" \
-    --arg slash_enabled "$enabled" \
-    '{profile:$profile,adaptive:$adaptive,gpu_mode:$mode,gpu_pending:$gpu_pending,gpu_target_mode:$gpu_target,gpu_name:$gpu,igpu_name:$igpu,dgpu_name:$dgpu,dgpu_disable:$disabled,gpu_mux_mode:$mux,dgpu_runtime:$runtime,nvidia_runtime:$runtime,keyboard_brightness:$keyboard,aura_mode:$aura_mode,aura_color:$aura_color,aura_locked:$aura_locked,slash_mode:$slash_mode,slash_brightness:$slash_brightness,slash_enabled:$slash_enabled}'
+# Which of the user's own processes hold the dGPU open (and so keep it awake).
+dgpu_users() {
+  local slot card render pid name seen=" "
+  slot=$(dgpu_slot)
+  [[ -n "$slot" ]] || { printf '[]'; return; }
+  card=$(readlink -f "/dev/dri/by-path/pci-$slot-card" 2>/dev/null || true)
+  render=$(readlink -f "/dev/dri/by-path/pci-$slot-render" 2>/dev/null || true)
+  while read -r pid; do
+    name=$(read_file "/proc/$pid/comm")
+    [[ -n "$name" && "$seen" != *" $name "* ]] && seen+="$name "
+  done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l -user "$(id -u)" -lname '/dev/*' -printf '%h %l\n' 2>/dev/null \
+    | awk -v card="$card" -v render="$render" '$2 ~ /^\/dev\/nvidia[0-9]+$/ || (card != "" && $2 == card) || (render != "" && $2 == render) { split($1, a, "/"); print a[3] }' \
+    | sort -un)
+  # shellcheck disable=SC2086
+  printf '%s\n' $seen | jq -R . | jq -sc 'map(select(length > 0))'
 }
 
-set_profile() {
-  local profile="${1:-}" applied_profile=""
-  case "$profile" in
-    quiet|Quiet) profile="Quiet" ;;
-    balanced|Balanced) profile="Balanced" ;;
-    performance|Performance) profile="Performance" ;;
-    next|cycle)
-      "$asusctl_bin" profile next
-      applied_profile=$(profile_name)
-      [[ "$applied_profile" =~ ^(Quiet|Balanced|Performance)$ ]] \
-        && set_fixed_profile "$applied_profile"
-      applied_profile=$(profile_name)
-      refresh_profile_widget "$applied_profile"
-      notify_profile "Profile: $applied_profile"
-      return
-      ;;
-    adaptive)
-      "$asusctl_bin" profile set --ac Balanced
-      "$asusctl_bin" profile set --battery Quiet
-      refresh_profile_widget "$(profile_name)"
-      notify_profile "Adaptive profiles: AC Balanced / battery Quiet"
-      return
-      ;;
-    *) die "profile must be quiet, balanced, performance, next, or adaptive" ;;
-  esac
-  set_fixed_profile "$profile"
-  refresh_profile_widget "$profile"
-  notify_profile "Profile: $profile"
+# ---------------------------------------------------------------- keyboard
+
+aura_config() {
+  local path
+  for path in /etc/asusd/aura_*.ron; do
+    [[ -r "$path" ]] && { printf '%s' "$path"; return; }
+  done
 }
 
-set_graphics() {
-  local requested="${1:-}" disabled mux
-  case "$requested" in
-    integrated) disabled=1; mux=1 ;;
-    hybrid) disabled=0; mux=1 ;;
-    ultimate|discrete) disabled=0; mux=0; requested=ultimate ;;
-    *) die "graphics must be integrated, hybrid, or ultimate" ;;
+aura_mode_id() {
+  case "$1" in
+    Static) printf 'static' ;; Breathe) printf 'breathe' ;;
+    RainbowCycle) printf 'rainbow-cycle' ;; RainbowWave) printf 'rainbow-wave' ;;
+    Pulse) printf 'pulse' ;; Star) printf 'stars' ;; Rain) printf 'rain' ;;
+    Highlight) printf 'highlight' ;; Laser) printf 'laser' ;; Ripple) printf 'ripple' ;;
+    Comet) printf 'comet' ;; Flash) printf 'flash' ;;
+    *) printf 'static' ;;
   esac
-  # asusd deliberately queues these GPU attributes and applies them on the
-  # next shutdown/boot. Do not reject a request just because NVIDIA is busy;
-  # the active session remains untouched until that reboot.
-  "$asusctl_bin" armoury set dgpu_disable "$disabled"
-  "$asusctl_bin" armoury set gpu_mux_mode "$mux"
-  write_gpu_pending "$requested"
-  notify "GPU mode scheduled: $requested (reboot required)"
+}
+
+# Prints: mode colour1 colour2 speed direction (from asusd's saved state)
+aura_state() {
+  local config
+  config=$(aura_config)
+  [[ -n "$config" ]] || { printf 'static ff2244 000000 Med Right\n'; return; }
+  awk '
+    function hex(r, g, b) { return sprintf("%02x%02x%02x", r, g, b) }
+    /current_mode:/ { mode = $2; gsub(/[^A-Za-z]/, "", mode) }
+    mode != "" && $0 ~ "^[[:space:]]*" mode ":[[:space:]]*\\(" { inside = 1; next }
+    inside && /colour1:/ { which = 1 }
+    inside && /colour2:/ { which = 2 }
+    inside && which && /r:/ { r = $2 + 0 }
+    inside && which && /g:/ { g = $2 + 0 }
+    inside && which && /b:/ { b = $2 + 0; c[which] = hex(r, g, b); which = 0 }
+    inside && /speed:/ { speed = $2; gsub(/[^A-Za-z]/, "", speed) }
+    inside && /direction:/ { dir = $2; gsub(/[^A-Za-z]/, "", dir); exit }
+    END { printf "%s %s %s %s %s\n", mode, (c[1] ? c[1] : "ff2244"), (c[2] ? c[2] : "000000"), (speed ? speed : "Med"), (dir ? dir : "Right") }
+  ' "$config"
+}
+
+aura_supported_modes() {
+  local board
+  board=$(read_file /sys/class/dmi/id/board_name)
+  awk -v board="$board" '
+    $0 ~ "device_name: \"" board "\"" { found = 1 }
+    found && /basic_modes:/ { sub(/.*\[/, ""); sub(/\].*/, ""); gsub(/[[:space:]]/, ""); print; exit }
+  ' /usr/share/asusd/aura_support.ron 2>/dev/null | tr ',' '\n' | while read -r mode; do
+    [[ -n "$mode" ]] && aura_mode_id "$mode" && printf '\n'
+  done | jq -R . | jq -sc 'map(select(length > 0)) | if length == 0 then ["static","breathe","pulse"] else . end'
+}
+
+keyboard_level() {
+  local value
+  value=$(read_file /sys/class/leds/asus::kbd_backlight/brightness)
+  case "$value" in 0) printf 'off' ;; 1) printf 'low' ;; 2) printf 'med' ;; 3) printf 'high' ;; *) printf 'unknown' ;; esac
 }
 
 set_keyboard() {
   case "${1:-}" in
-    off|low|med|high) "$asusctl_bin" leds set "$1" ;;
-    up|cycle) "$asusctl_bin" leds next ;;
-    down) "$asusctl_bin" leds prev ;;
-    *) die "keyboard level must be off, low, med, high, up, down, or cycle" ;;
+    off|low|med|high) asus leds set "$1" >/dev/null ;;
+    up|next|cycle) asus leds next >/dev/null ;;
+    down|prev) asus leds prev >/dev/null ;;
+    *) die "keyboard level must be off, low, med, high, up or down" ;;
   esac
-  notify "Keyboard backlight: $(keyboard_level)"
+  notify "Keyboard · $(keyboard_level)"
+  refresh_widget
 }
 
-set_aura_mode() {
-  local mode="${1:-}" colour="${2:-ff2244}"
-  [[ "$colour" =~ ^[0-9A-Fa-f]{6}$ ]] || die "aura color must be a 6-digit RGB value, e.g. 33ccff"
-  apply_aura_effect "$mode" "$colour"
-  aura_lock_enabled && write_aura_lock "$mode" "$colour" || true
-  notify "Keyboard Aura: $mode"
-}
-
-set_slash_mode() {
-  local requested="${1:-}" mode
-  case "$requested" in
-    static|Static) mode=Static ;;
-    bounce|Bounce) mode=Bounce ;;
-    slash|Slash) mode=Slash ;;
-    loading|Loading) mode=Loading ;;
-    bitstream|BitStream) mode=BitStream ;;
-    transmission|Transmission) mode=Transmission ;;
-    flow|Flow) mode=Flow ;;
-    flux|Flux) mode=Flux ;;
-    phantom|Phantom) mode=Phantom ;;
-    spectrum|Spectrum) mode=Spectrum ;;
-    hazard|Hazard) mode=Hazard ;;
-    interfacing|Interfacing) mode=Interfacing ;;
-    ramp|Ramp) mode=Ramp ;;
-    gameover|GameOver) mode=GameOver ;;
-    start|Start) mode=Start ;;
-    buzzer|Buzzer) mode=Buzzer ;;
-    *) die "unsupported Slash mode: $requested" ;;
+apply_aura_effect() {
+  local mode="$1" colour="$2" colour2="${3:-000000}" speed="${4:-med}" direction="${5:-right}"
+  speed=${speed,,}; direction=${direction,,}
+  [[ "$speed" =~ ^(low|med|high)$ ]] || speed=med
+  [[ "$direction" =~ ^(left|right|up|down)$ ]] || direction=right
+  is_hex "$colour" || die "colour must be six hex digits"
+  is_hex "$colour2" || colour2=000000
+  case "$mode" in
+    static|pulse|highlight|laser|ripple|comet|flash)
+      if [[ "$mode" == static || "$mode" == pulse ]]; then
+        asus aura effect "$mode" --colour "$colour" >/dev/null
+      else
+        asus aura effect "$mode" --colour "$colour" --speed "$speed" >/dev/null
+      fi ;;
+    breathe) asus aura effect breathe --colour "$colour" --colour2 "$colour2" --speed "$speed" >/dev/null ;;
+    stars) asus aura effect stars --colour "$colour" --colour2 "$colour2" --speed "$speed" >/dev/null ;;
+    rainbow-cycle|rain) asus aura effect "$mode" --speed "$speed" >/dev/null ;;
+    rainbow-wave) asus aura effect rainbow-wave --direction "$direction" --speed "$speed" >/dev/null ;;
+    *) die "unsupported Aura effect: $mode" ;;
   esac
-  "$asusctl_bin" slash --mode "$mode"
-  notify "Slash mode: $mode"
 }
 
-set_slash_brightness() {
-  local brightness="${1:-}"
-  [[ "$brightness" =~ ^[0-9]+$ && "$brightness" -le 255 ]] || die "Slash brightness must be 0-255"
-  "$asusctl_bin" slash --brightness "$brightness"
-  notify "Slash brightness: $brightness/255"
+aura_lock_values() {
+  local mode colour colour2 speed direction
+  [[ -r "$aura_lock_file" ]] || return 1
+  mode=$(sed -n 's/^mode=//p' "$aura_lock_file" | head -n1)
+  colour=$(sed -n 's/^colour=//p' "$aura_lock_file" | head -n1)
+  colour2=$(sed -n 's/^colour2=//p' "$aura_lock_file" | head -n1)
+  speed=$(sed -n 's/^speed=//p' "$aura_lock_file" | head -n1)
+  direction=$(sed -n 's/^direction=//p' "$aura_lock_file" | head -n1)
+  [[ " $aura_mode_ids " == *" $mode "* ]] && is_hex "$colour" || return 1
+  printf '%s %s %s %s %s\n' "$mode" "${colour,,}" "${colour2:-000000}" "${speed:-med}" "${direction:-right}"
+}
+
+aura_lock_enabled() { aura_lock_values >/dev/null 2>&1; }
+
+save_aura_lock() {
+  write_private "$aura_lock_file" "$(printf 'mode=%s\ncolour=%s\ncolour2=%s\nspeed=%s\ndirection=%s' "$@")"
+}
+
+set_aura() {
+  local mode="${1:-}" colour="${2:-}" colour2="${3:-}" speed="${4:-}" direction="${5:-}"
+  local cur_mode cur_c1 cur_c2 cur_speed cur_dir
+  read -r cur_mode cur_c1 cur_c2 cur_speed cur_dir < <(aura_state)
+  [[ -n "$mode" && "$mode" != - ]] || mode=$(aura_mode_id "$cur_mode")
+  [[ " $aura_mode_ids " == *" $mode "* ]] || die "unsupported Aura effect: $mode"
+  [[ -n "$colour" && "$colour" != - ]] || colour=$cur_c1
+  [[ -n "$colour2" && "$colour2" != - ]] || colour2=$cur_c2
+  [[ -n "$speed" && "$speed" != - ]] || speed=$cur_speed
+  [[ -n "$direction" && "$direction" != - ]] || direction=$cur_dir
+  apply_aura_effect "$mode" "$colour" "$colour2" "$speed" "$direction"
+  aura_lock_enabled && save_aura_lock "$mode" "${colour,,}" "${colour2,,}" "${speed,,}" "${direction,,}" || true
+  refresh_widget
+}
+
+aura_next() {
+  asus aura effect --next-mode >/dev/null
+  local mode c1 c2 speed dir
+  read -r mode c1 c2 speed dir < <(aura_state)
+  aura_lock_enabled && save_aura_lock "$(aura_mode_id "$mode")" "$c1" "$c2" "${speed,,}" "${dir,,}" || true
+  notify "Keyboard · $(aura_mode_id "$mode")"
+  refresh_widget
+}
+
+set_aura_lock() {
+  local mode c1 c2 speed dir
+  case "${1:-}" in
+    on)
+      read -r mode c1 c2 speed dir < <(aura_state)
+      save_aura_lock "$(aura_mode_id "$mode")" "$c1" "$c2" "${speed,,}" "${dir,,}"
+      [[ -x "$aura_lock_hook_template" ]] || die "keyboard-color lock hook is unavailable"
+      install -Dm700 "$aura_lock_hook_template" "$aura_lock_hook"
+      notify "Keyboard color lock · on"
+      ;;
+    off)
+      rm -f -- "$aura_lock_file" "$aura_lock_hook"
+      notify "Keyboard color lock · off"
+      ;;
+    apply)
+      read -r mode c1 c2 speed dir < <(aura_lock_values) || return 0
+      apply_aura_effect "$mode" "$c1" "$c2" "$speed" "$dir"
+      ;;
+    *) die "aura-lock must be on, off or apply" ;;
+  esac
+  refresh_widget
+}
+
+# Keyboard lighting power states (boot, awake, sleep, shutdown).
+aura_power_json() {
+  local config
+  config=$(aura_config)
+  [[ -n "$config" ]] || { printf '{}'; return; }
+  awk '
+    /zone: Keyboard/ { kb = 1 }
+    kb && /boot:/ { boot = ($0 ~ /true/) }
+    kb && /awake:/ { awake = ($0 ~ /true/) }
+    kb && /sleep:/ { sleep_ = ($0 ~ /true/) }
+    kb && /shutdown:/ { shutdown = ($0 ~ /true/); exit }
+    END {
+      if (!kb) { print "{}"; exit }
+      printf "{\"boot\":%s,\"awake\":%s,\"sleep\":%s,\"shutdown\":%s}\n", boot ? "true" : "false", awake ? "true" : "false", sleep_ ? "true" : "false", shutdown ? "true" : "false"
+    }
+  ' "$config"
+}
+
+set_aura_power() {
+  local boot="${1:-}" awake="${2:-}" sleep="${3:-}" shutdown="${4:-}" args=()
+  for value in "$boot" "$awake" "$sleep" "$shutdown"; do
+    [[ "$value" =~ ^(true|false)$ ]] || die "aura-power takes four true/false values: boot awake sleep shutdown"
+  done
+  [[ "$boot" == true ]] && args+=(--boot)
+  [[ "$awake" == true ]] && args+=(--awake)
+  [[ "$sleep" == true ]] && args+=(--sleep)
+  [[ "$shutdown" == true ]] && args+=(--shutdown)
+  asus aura power keyboard "${args[@]}" >/dev/null
+  refresh_widget
+}
+
+# -------------------------------------------------------------------- slash
+
+slash_json() {
+  [[ -r "$slash_config" ]] || { printf '{"supported":false}'; return; }
+  awk '
+    function val(line) { sub(/^[^:]*:[[:space:]]*/, "", line); sub(/,[[:space:]]*$/, "", line); return line }
+    /^[[:space:]]*enabled:/ { enabled = val($0) }
+    /^[[:space:]]*brightness:/ { brightness = val($0) }
+    /^[[:space:]]*display_interval:/ { interval = val($0) }
+    /^[[:space:]]*display_mode:/ { mode = val($0) }
+    /^[[:space:]]*show_on_boot:/ { boot = val($0) }
+    /^[[:space:]]*show_on_shutdown:/ { shutdown = val($0) }
+    /^[[:space:]]*show_on_sleep:/ { sleep_ = val($0) }
+    /^[[:space:]]*show_on_battery:/ { battery = val($0) }
+    /^[[:space:]]*show_battery_warning:/ { warning = val($0) }
+    END {
+      printf "{\"supported\":true,\"enabled\":%s,\"brightness\":%d,\"interval\":%d,\"mode\":\"%s\",\"boot\":%s,\"shutdown\":%s,\"sleep\":%s,\"battery\":%s,\"warning\":%s}\n",
+        enabled == "true" ? "true" : "false", brightness + 0, interval + 0, mode,
+        boot == "false" ? "false" : "true", shutdown == "false" ? "false" : "true",
+        sleep_ == "false" ? "false" : "true", battery == "false" ? "false" : "true",
+        warning == "false" ? "false" : "true"
+    }
+  ' "$slash_config"
+}
+
+set_slash() {
+  local key="${1:-}" value="${2:-}" flag
+  case "$key" in
+    on) asus slash set --enable >/dev/null; notify "Slash · on" ;;
+    off) asus slash set --disable >/dev/null; notify "Slash · off" ;;
+    mode)
+      [[ " $slash_mode_ids " == *" $value "* ]] || die "unsupported Slash animation: $value"
+      asus slash set --mode "$value" >/dev/null ;;
+    brightness)
+      is_uint "$value" && ((value <= 255)) || die "Slash brightness must be 0-255"
+      asus slash set --brightness "$value" >/dev/null ;;
+    interval)
+      is_uint "$value" && ((value <= 5)) || die "Slash interval must be 0-5"
+      asus slash set --interval "$value" >/dev/null ;;
+    boot|shutdown|sleep|battery|warning)
+      [[ "$value" =~ ^(true|false)$ ]] || die "Slash $key must be true or false"
+      case "$key" in
+        boot) flag=--show-on-boot ;; shutdown) flag=--show-on-shutdown ;;
+        sleep) flag=--show-on-sleep ;; battery) flag=--show-on-battery ;;
+        warning) flag=--show-battery-warning ;;
+      esac
+      asus slash set "$flag" "$value" >/dev/null ;;
+    *) die "slash takes on, off, mode NAME, brightness 0-255, interval 0-5, or boot|shutdown|sleep|battery|warning true|false" ;;
+  esac
+  refresh_widget
+}
+
+# ------------------------------------------------------------------- battery
+
+set_charge_limit() {
+  local limit="${1:-}"
+  is_uint "$limit" && ((limit >= 20 && limit <= 100)) || die "charge limit must be 20-100"
+  asus battery limit "$limit" >/dev/null
+  notify "Charge limit · $limit%"
+  refresh_widget
+}
+
+battery_oneshot() {
+  asus battery oneshot >/dev/null
+  notify "Charging to 100% once"
+  refresh_widget
+}
+
+# ------------------------------------------------------------------- display
+
+internal_display_json() {
+  command -v hyprctl >/dev/null 2>&1 || { printf '{}'; return; }
+  hyprctl monitors -j 2>/dev/null | jq -c '
+    (map(select(.name | test("^(eDP|LVDS|DSI)"))) | first) as $m
+    | if $m == null then {} else {
+        name: $m.name,
+        width: $m.width, height: $m.height,
+        refresh: ($m.refreshRate | round),
+        rates: ([$m.availableModes[]
+                 | capture("^(?<w>[0-9]+)x(?<h>[0-9]+)@(?<r>[0-9.]+)Hz$")
+                 | select((.w | tonumber) == $m.width and (.h | tonumber) == $m.height)
+                 | (.r | tonumber | round)] | unique | reverse)
+      } end' 2>/dev/null || printf '{}'
+}
+
+set_refresh() {
+  local rate="${1:-}" display name width height
+  display=$(internal_display_json)
+  name=$(jq -r '.name // empty' <<< "$display")
+  [[ -n "$name" ]] || die "no internal display found"
+  width=$(jq -r '.width' <<< "$display"); height=$(jq -r '.height' <<< "$display")
+  case "$rate" in
+    max) rate=$(jq -r '.rates | max' <<< "$display") ;;
+    min) rate=$(jq -r '.rates | min' <<< "$display") ;;
+  esac
+  is_uint "$rate" || die "refresh must be a rate in Hz, max or min"
+  jq -e --argjson r "$rate" '.rates | index($r) != null' <<< "$display" >/dev/null \
+    || die "${rate}Hz is not available on $name"
+  [[ "$name" =~ ^[A-Za-z0-9-]+$ ]] || die "unexpected display name"
+  # hyprctl keyword is rejected under the Lua config; hl.monitor updates the
+  # existing rule and keeps its position and scale.
+  hyprctl eval "hl.monitor({ output = \"$name\", mode = \"${width}x${height}@${rate}\" })" >/dev/null
+  [[ "${2:-}" == quiet ]] || notify "Display · ${rate}Hz"
+  refresh_widget
+}
+
+set_toggle_attr() {
+  local attr="$1" value="$2" label="$3"
+  attr_exists "$attr" || die "$label is not supported on this laptop"
+  case "$value" in on|1|true) value=1 ;; off|0|false) value=0 ;; *) die "$label must be on or off" ;; esac
+  asus armoury set "$attr" "$value" >/dev/null
+  notify "$label · $([[ "$value" == 1 ]] && echo on || echo off)"
+  refresh_widget
 }
 
 toggle_airplane() {
   command -v rfkill >/dev/null 2>&1 || die "rfkill is not installed"
-  local soft_blocked
-  soft_blocked=$(rfkill list 2>/dev/null | awk -F': ' '/Soft blocked:/ {print $2}' | sort -u | head -n1)
-  if [[ "$soft_blocked" == yes ]]; then
-    rfkill unblock all
-    notify "Airplane mode: off"
+  if rfkill list 2>/dev/null | grep -q 'Soft blocked: no'; then
+    rfkill block all; notify "Airplane mode · on"
   else
-    rfkill block all
-    notify "Airplane mode: on"
+    rfkill unblock all; notify "Airplane mode · off"
   fi
 }
+
+# -------------------------------------------------------------------- status
+
+status_json() {
+  local active ac battery gpu pending names igpu dgpu runtime mode c1 c2 speed dir bat
+  read -r active ac battery < <(profile_state)
+  [[ -n "$active" ]] || active=$(canonical_profile "$(read_file /sys/firmware/acpi/platform_profile)" || printf 'Balanced')
+  gpu=$(gpu_mode)
+  pending=$(gpu_pending_mode)
+  mapfile -t names < <(gpu_names)
+  igpu="${names[0]:-Integrated GPU}"; dgpu="${names[1]:-Discrete GPU}"
+  runtime=$(dgpu_runtime)
+  read -r mode c1 c2 speed dir < <(aura_state)
+  bat=$(battery_dir)
+
+  jq -cn \
+    --arg model "$(read_file /sys/class/dmi/id/product_family "ROG Laptop")" \
+    --arg board "$(read_file /sys/class/dmi/id/board_name)" \
+    --arg profile "${active:-Balanced}" --arg ac "${ac:-$active}" --arg battery "${battery:-$active}" \
+    --argjson on_battery "$(on_battery && echo true || echo false)" \
+    --argjson tuning "$(tuning_enabled "${active:-Balanced}")" \
+    --argjson limits "$(limits_json)" \
+    --arg gpu_mode "$gpu" --arg gpu_pending "$pending" \
+    --argjson pending_reboot "$( [[ "$(attr_value pending_reboot)" == 1 ]] && echo true || echo false)" \
+    --arg igpu "$igpu" --arg dgpu "$dgpu" --arg runtime "$runtime" \
+    --arg keyboard "$(keyboard_level)" \
+    --arg aura_mode "$(aura_mode_id "$mode")" --arg aura_color "$c1" --arg aura_color2 "$c2" \
+    --arg aura_speed "${speed,,}" --arg aura_direction "${dir,,}" \
+    --argjson aura_modes "$(aura_supported_modes)" \
+    --argjson aura_locked "$(aura_lock_enabled && echo true || echo false)" \
+    --argjson aura_power "$(aura_power_json)" \
+    --argjson slash "$(slash_json)" \
+    --arg charge_limit "$(read_file "$bat/charge_control_end_threshold")" \
+    --arg boot_sound "$(attr_value boot_sound)" --arg overdrive "$(attr_value panel_overdrive)" \
+    --argjson display "$(internal_display_json)" \
+    --argjson budget "$(budget_json "${active:-Balanced}")" \
+    '{
+      model:$model, board:$board,
+      profile:$profile, ac_profile:$ac, battery_profile:$battery, auto:($ac != $battery),
+      on_battery:$on_battery, tuning:$tuning, limits:$limits,
+      gpu_mode:$gpu_mode, gpu_pending:$gpu_pending, pending_reboot:$pending_reboot,
+      igpu_name:$igpu, dgpu_name:$dgpu, dgpu_runtime:$runtime,
+      keyboard:$keyboard,
+      aura:{mode:$aura_mode, color:$aura_color, color2:$aura_color2, speed:$aura_speed, direction:$aura_direction, modes:$aura_modes, locked:$aura_locked, power:$aura_power},
+      slash:$slash,
+      charge_limit:($charge_limit | tonumber? // null),
+      boot_sound:(if $boot_sound == "" then null else $boot_sound == "1" end),
+      overdrive:(if $overdrive == "" then null else $overdrive == "1" end),
+      display:$display, budget:$budget
+    }'
+}
+
+hwmon_by_name() {
+  local hwmon
+  for hwmon in /sys/class/hwmon/hwmon*; do
+    [[ "$(read_file "$hwmon/name")" == "$1" ]] && { printf '%s' "$hwmon"; return; }
+  done
+}
+
+milli() { local v; v=$(read_file "$1"); is_uint "$v" && printf '%d' $(((v + 500) / 1000)) || printf 'null'; }
+
+telemetry_json() {
+  local cpu igpu asus bat runtime dgpu_temp=null dgpu_power=null current voltage power=null
+  local cpu_fan=null gpu_fan=null mid_fan=null full design health=null label i src profile dgpu
+  cpu=$(hwmon_by_name k10temp); [[ -n "$cpu" ]] || cpu=$(hwmon_by_name coretemp)
+  igpu=$(hwmon_by_name amdgpu)
+  asus=$(hwmon_by_name asus)
+  if [[ -n "$asus" ]]; then
+    for i in 1 2 3; do
+      [[ -r "$asus/fan${i}_input" ]] || continue
+      label=$(read_file "$asus/fan${i}_label")
+      case "${label,,}" in
+        *cpu*) cpu_fan=$(read_file "$asus/fan${i}_input") ;;
+        *gpu*) gpu_fan=$(read_file "$asus/fan${i}_input") ;;
+        *mid*) mid_fan=$(read_file "$asus/fan${i}_input") ;;
+      esac
+    done
+  fi
+  runtime=$(dgpu_runtime)
+  on_battery && src=battery || src=ac
+  profile=$(canonical_profile "$(read_file /sys/firmware/acpi/platform_profile)" || printf 'Balanced')
+  dgpu=null
+  [[ "$runtime" == active ]] && dgpu=$(dgpu_json "$src" "$profile")
+  dgpu_temp=$(jq -r '.temp // "null"' <<< "$dgpu"); dgpu_power=$(jq -r 'if .power then (.power | round) else "null" end' <<< "$dgpu")
+  bat=$(battery_dir)
+  if [[ -n "$bat" ]]; then
+    if [[ -r "$bat/power_now" ]]; then
+      power=$(read_file "$bat/power_now")
+      is_uint "$power" && power=$(awk -v p="$power" 'BEGIN { printf "%.1f", p / 1000000 }') || power=null
+    else
+      current=$(read_file "$bat/current_now"); voltage=$(read_file "$bat/voltage_now")
+      is_uint "$current" && is_uint "$voltage" \
+        && power=$(awk -v c="$current" -v v="$voltage" 'BEGIN { printf "%.1f", c * v / 1e12 }')
+    fi
+    full=$(read_file "$bat/charge_full"); design=$(read_file "$bat/charge_full_design")
+    [[ -n "$full" ]] || { full=$(read_file "$bat/energy_full"); design=$(read_file "$bat/energy_full_design"); }
+    is_uint "$full" && is_uint "$design" && ((design > 0)) && health=$((full * 100 / design))
+  fi
+  jq -cn \
+    --argjson cpu_temp "$( [[ -n "$cpu" ]] && milli "$cpu/temp1_input" || echo null)" \
+    --argjson igpu_temp "$( [[ -n "$igpu" ]] && milli "$igpu/temp1_input" || echo null)" \
+    --argjson igpu_power "$( [[ -n "$igpu" && -r "$igpu/power1_input" ]] && awk -v p="$(read_file "$igpu/power1_input")" 'BEGIN { printf "%.0f", p / 1000000 }' || echo null)" \
+    --argjson cpu_fan "${cpu_fan:-null}" --argjson gpu_fan "${gpu_fan:-null}" --argjson mid_fan "${mid_fan:-null}" \
+    --arg runtime "$runtime" --argjson dgpu_temp "$dgpu_temp" --argjson dgpu_power "$dgpu_power" \
+    --argjson dgpu_users "$( [[ "$runtime" == active ]] && dgpu_users || echo '[]')" \
+    --argjson battery_percent "$( [[ -n "$bat" ]] && read_file "$bat/capacity" null || echo null)" \
+    --arg battery_status "$( [[ -n "$bat" ]] && read_file "$bat/status" || true)" \
+    --argjson battery_power "${power:-null}" \
+    --argjson battery_health "${health:-null}" \
+    --argjson battery_cycles "$( [[ -n "$bat" ]] && read_file "$bat/cycle_count" null || echo null)" \
+    --argjson on_battery "$(on_battery && echo true || echo false)" \
+    --argjson igpu "$(igpu_json)" --argjson dgpu "$dgpu" \
+    --arg cpu_clock "$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | sort -n | tail -n1)" \
+    '{cpu_temp:$cpu_temp, igpu_temp:$igpu_temp, igpu_power:$igpu_power, igpu:$igpu, dgpu:$dgpu,
+      cpu_clock_mhz:(($cpu_clock | tonumber? // 0) / 1000 | round),
+      cpu_fan:$cpu_fan, gpu_fan:$gpu_fan, mid_fan:$mid_fan,
+      dgpu_runtime:$runtime, dgpu_temp:$dgpu_temp, dgpu_power:$dgpu_power, dgpu_users:$dgpu_users,
+      battery_percent:$battery_percent, battery_status:$battery_status, battery_power:$battery_power,
+      battery_health:$battery_health, battery_cycles:$battery_cycles, on_battery:$on_battery}'
+}
+
+# -------------------------------------------------------------- power budget
+#
+# Each mode's real power limits live in the firmware (the EC and AMD PMF) and
+# can't be read back. What can be read is gathered here: each mode's CPU
+# energy preference and boost, any custom limits, the ranges the kernel allows
+# on each power source, and what this machine has actually been seen doing in
+# each mode: battery draw, APU package power and the dGPU's enforced cap.
+
+# learn: reads "KIND KEY VALUE" lines. KIND is avg (running mean over the last
+# 60 samples), max, min or set. The file is rewritten only when it changes.
+learn() {
+  local current next
+  current=$( [[ -r "$learned_file" ]] && cat -- "$learned_file" || true)
+  next=$(awk '
+    FNR == NR { if ($1 ~ /^(avg|max|min|set)$/ && $3 ~ /^[0-9]+(\.[0-9]+)?$/) { kind[$2] = $1; val[$2] = $3; order[++k] = $2 }; next }
+    NF >= 2 { v[$1] = $2 + 0; n[$1] = $3 + 0; keys[++m] = $1 }
+    END {
+      for (i = 1; i <= k; i++) {
+        key = order[i]; x = val[key] + 0
+        if (!(key in v)) { v[key] = x; n[key] = 1; keys[++m] = key; continue }
+        if (kind[key] == "avg") { n[key] = (n[key] < 60) ? n[key] + 1 : 60; v[key] += (x - v[key]) / n[key] }
+        else if (kind[key] == "max") { if (x > v[key]) v[key] = x }
+        else if (kind[key] == "min") { if (x < v[key]) v[key] = x }
+        else v[key] = x
+      }
+      for (i = 1; i <= m; i++) printf "%s %.1f %d\n", keys[i], v[keys[i]], n[keys[i]]
+    }
+  ' - <(printf '%s\n' "$current") | sort)
+  [[ "$next" == "$current" ]] || write_private "$learned_file" "$next"
+}
+
+learned_json() {
+  [[ -r "$learned_file" ]] || { printf '{}'; return; }
+  awk 'NF >= 2 { printf "%s\"%s\":%s", (n++ ? "," : ""), $1, $2 + 0 } BEGIN { printf "{" } END { printf "}" }' "$learned_file"
+}
+
+apu_power_watts() {
+  local amd
+  amd=$(hwmon_by_name amdgpu)
+  [[ -n "$amd" && -r "$amd/power1_input" ]] || return 0
+  awk -v p="$(read_file "$amd/power1_input")" 'BEGIN { if (p ~ /^[0-9]+$/) printf "%.1f", p / 1000000 }'
+}
+
+battery_watts() {
+  local bat="$1" current voltage
+  if [[ -r "$bat/power_now" ]]; then
+    awk -v p="$(read_file "$bat/power_now")" 'BEGIN { if (p ~ /^[0-9]+$/) printf "%.1f", p / 1000000 }'
+  else
+    current=$(read_file "$bat/current_now"); voltage=$(read_file "$bat/voltage_now")
+    is_uint "$current" && is_uint "$voltage" && awk -v c="$current" -v v="$voltage" 'BEGIN { printf "%.1f", c * v / 1e12 }'
+  fi
+  return 0
+}
+
+# Sampled with each status read, at most once a minute.
+learn_status_sample() {
+  local profile="$1" src bat draw apu name lo hi lines=""
+  if [[ -r "$learned_file" ]] && (( $(date +%s) - $(stat -c %Y -- "$learned_file" 2>/dev/null || echo 0) < 55 )); then
+    return 0
+  fi
+  on_battery && src=battery || src=ac
+  bat=$(battery_dir)
+  if [[ "$src" == battery && -n "$bat" && "$(read_file "$bat/status")" == Discharging ]]; then
+    draw=$(battery_watts "$bat")
+    [[ -n "$draw" ]] && lines+="avg draw.$profile $draw"$'\n'
+  fi
+  apu=$(apu_power_watts)
+  [[ -n "$apu" ]] && lines+="max apu.$src.$profile $apu"$'\n'
+  for name in $ppt_names; do
+    lo=$(attr_meta "$name" min_value); hi=$(attr_meta "$name" max_value)
+    is_uint "$lo" && is_uint "$hi" && lines+="set range.$src.$name.min $lo"$'\n'"set range.$src.$name.max $hi"$'\n'
+  done
+  if [[ "$(read_file /sys/devices/system/cpu/cpu0/cpufreq/boost)" == 0 ]]; then
+    lo=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq 2>/dev/null | sort -n | head -n1)
+    is_uint "$lo" && lines+="set cpu_base_mhz $((lo / 1000))"$'\n'
+  fi
+  lines+="set stamp $(date +%s)"$'\n'
+  printf '%s' "$lines" | learn
+}
+
+# Per-mode facts for the power source in use: CPU energy preference, whether
+# power-profiles-daemon allows CPU boost, and any custom limits.
+modes_json() {
+  local table ppd=false
+  on_battery && table=dc_profile_tunings || table=ac_profile_tunings
+  [[ "$(read_file /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver)" == amd-pstate* ]] \
+    && command -v powerprofilesctl >/dev/null 2>&1 && ppd=true
+  awk -v table="$table" -v ppd="$ppd" '
+    function json_epp(p) { return (p in epp) ? "\"" epp[p] "\"" : "null" }
+    /profile_quiet_epp:/ { gsub(/[ ,]/, "", $2); epp["Quiet"] = $2 }
+    /profile_balanced_epp:/ { gsub(/[ ,]/, "", $2); epp["Balanced"] = $2 }
+    /profile_performance_epp:/ { gsub(/[ ,]/, "", $2); epp["Performance"] = $2 }
+    $0 ~ "^[[:space:]]*" table ":" { inside = 1; next }
+    inside && /^[[:space:]]*[a-z_]+_profile_tunings:|^[[:space:]]*armoury_settings:/ { inside = 0 }
+    inside && /^[[:space:]]*(Quiet|Balanced|Performance):/ { p = $1; sub(/:.*/, "", p); next }
+    inside && p != "" && /enabled:/ { enabled[p] = ($0 ~ /true/) ? "true" : "false"; next }
+    inside && p != "" && /^[[:space:]]*[A-Za-z0-9]+:[[:space:]]*[0-9]+/ {
+      k = $1; sub(/:.*/, "", k); v = $2; gsub(/[^0-9]/, "", v)
+      group[p] = group[p] (group[p] == "" ? "" : ",") "\"" k "\":" v
+    }
+    END {
+      printf "{"
+      split("Quiet Balanced Performance", names, " ")
+      for (i = 1; i <= 3; i++) {
+        p = names[i]
+        boost = (ppd == "true") ? ((p == "Quiet") ? "false" : "true") : "null"
+        custom = (enabled[p] == "true") ? "{" group[p] "}" : "null"
+        printf "%s\"%s\":{\"epp\":%s,\"boost\":%s,\"custom\":%s}", (i > 1 ? "," : ""), p, json_epp(p), boost, custom
+      }
+      printf "}"
+    }
+  ' "$asusd_config" 2>/dev/null || printf '{}'
+}
+
+# The CPU clock ceiling: the lowest frequency limit any source places on the
+# cores. With boost on it should be the hardware maximum; when it isn't, some
+# limit (the user request, the firmware's _PPC, a thermal device) holds it.
+cpu_json() {
+  local dir="/sys/devices/system/cpu/cpu0/cpufreq" ceiling hw boost
+  boost=$(read_file "$dir/boost")
+  # The fastest core's limit: compact cores top out lower by design.
+  ceiling=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq 2>/dev/null | sort -n | tail -n1)
+  hw=$(cat /sys/devices/system/cpu/cpu*/cpufreq/amd_pstate_max_freq 2>/dev/null | sort -n | tail -n1)
+  [[ -n "$hw" ]] || hw=$(cat /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq 2>/dev/null | sort -n | tail -n1)
+  jq -cn --arg boost "$boost" --arg epp "$(read_file "$dir/energy_performance_preference")" \
+    --arg ceiling "$ceiling" --arg hw "$hw" --arg driver "$(read_file "$dir/scaling_driver")" \
+    '($ceiling | tonumber? // 0) as $c | ($hw | tonumber? // 0) as $h |
+     {driver:$driver, boost:(if $boost == "" then null else $boost == "1" end), epp:$epp,
+      ceiling_mhz:(($c / 1000) | round), max_mhz:(($h / 1000) | round),
+      capped:($boost == "1" and $h > 0 and $c > 0 and $c < $h * 0.9)}'
+}
+
+battery_energy_json() {
+  local bat now full design volts
+  bat=$(battery_dir)
+  [[ -n "$bat" ]] || { printf 'null'; return; }
+  if [[ -r "$bat/energy_now" ]]; then
+    now=$(read_file "$bat/energy_now"); full=$(read_file "$bat/energy_full"); design=$(read_file "$bat/energy_full_design")
+    jq -cn --arg n "$now" --arg f "$full" --arg d "$design" \
+      '{now_wh:(($n|tonumber? // 0)/1e6), full_wh:(($f|tonumber? // 0)/1e6), design_wh:(($d|tonumber? // 0)/1e6)}'
+  else
+    now=$(read_file "$bat/charge_now"); full=$(read_file "$bat/charge_full"); design=$(read_file "$bat/charge_full_design")
+    volts=$(read_file "$bat/voltage_min_design" "$(read_file "$bat/voltage_now")")
+    jq -cn --arg n "$now" --arg f "$full" --arg d "$design" --arg v "$volts" \
+      '($v|tonumber? // 0) as $v | {now_wh:(($n|tonumber? // 0)*$v/1e12), full_wh:(($f|tonumber? // 0)*$v/1e12), design_wh:(($d|tonumber? // 0)*$v/1e12)}'
+  fi
+}
+
+budget_json() {
+  local profile="$1"
+  learn_status_sample "$profile" || true
+  jq -cn --argjson modes "$(modes_json)" --argjson cpu "$(cpu_json)" \
+    --argjson battery "$(battery_energy_json)" --argjson learned "$(learned_json)" \
+    '{modes:$modes, cpu:$cpu, battery:$battery, learned:$learned}'
+}
+
+# Integrated GPU: clock, load and memory, read from amdgpu.
+igpu_json() {
+  local slot dev amd clock_max
+  slot=$(igpu_slot); dev="/sys/bus/pci/devices/$slot"
+  [[ -n "$slot" && -d "$dev" ]] || { printf 'null'; return; }
+  amd=$(hwmon_by_name amdgpu)
+  clock_max=$(awk '{ v = $2; sub(/[Mm]hz.*/, "", v); if (v + 0 > m) m = v + 0 } END { print m + 0 }' "$dev/pp_dpm_sclk" 2>/dev/null)
+  jq -cn --arg clock "$( [[ -n "$amd" ]] && read_file "$amd/freq1_input")" --arg clock_max "${clock_max:-0}" \
+    --arg busy "$(read_file "$dev/gpu_busy_percent")" --arg vram "$(read_file "$dev/mem_info_vram_total")" \
+    --arg gtt "$(read_file "$dev/mem_info_gtt_total")" --arg level "$(read_file "$dev/power_dpm_force_performance_level")" \
+    --arg apu "$(apu_power_watts)" \
+    '{clock_mhz:(($clock|tonumber? // null) | if . then (. / 1e6 | round) else null end),
+      clock_max_mhz:($clock_max|tonumber? // null), busy:($busy|tonumber? // null),
+      vram_mb:(($vram|tonumber? // 0) / 1048576 | round), shared_mb:(($gtt|tonumber? // 0) / 1048576 | round),
+      dpm:$level, apu_power:($apu|tonumber? // null)}'
+}
+
+# Discrete GPU details, only while it is already awake.
+dgpu_json() {
+  local src="$1" profile="$2" line pstate power cap def max clock clock_max mem util temp reasons vram
+  command -v nvidia-smi >/dev/null 2>&1 || { printf 'null'; return; }
+  line=$(timeout 2 nvidia-smi --query-gpu=pstate,power.draw,enforced.power.limit,power.default_limit,power.max_limit,clocks.gr,clocks.max.gr,clocks.mem,utilization.gpu,temperature.gpu,clocks_event_reasons.active,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1) || true
+  [[ -n "$line" ]] || { printf 'null'; return; }
+  IFS=',' read -r pstate power cap def max clock clock_max mem util temp reasons vram <<< "${line// /}"
+  {
+    [[ "$cap" =~ ^[0-9.]+$ ]] && printf 'max dgpu_cap.%s.%s %s\n' "$src" "$profile" "$cap"
+    [[ "$power" =~ ^[0-9.]+$ ]] && printf 'max dgpu_peak.%s.%s %s\n' "$src" "$profile" "$power"
+    [[ "$max" =~ ^[0-9.]+$ ]] && printf 'set dgpu_max_cap %s\n' "$max"
+    [[ "$pstate" == P8 && "$power" =~ ^[0-9.]+$ ]] && printf 'avg dgpu_idle %s\n' "$power"
+  } | learn
+  jq -cn --arg pstate "$pstate" --arg power "$power" --arg cap "$cap" --arg def "$def" --arg max "$max" \
+    --arg clock "$clock" --arg clock_max "$clock_max" --arg mem "$mem" --arg util "$util" --arg temp "$temp" \
+    --arg reasons "$reasons" --arg vram "$vram" \
+    'def num: tonumber? // null;
+     ($reasons | ltrimstr("0x") | ascii_downcase) as $hex |
+     ([$hex | explode[] | if . >= 97 then . - 87 else . - 48 end] | reduce .[] as $d (0; . * 16 + $d)) as $bits |
+     def bit($b): (($bits / $b | floor) % 2) == 1;
+     {pstate:$pstate, power:($power|num), cap:($cap|num), default_cap:($def|num), max_cap:($max|num),
+      clock_mhz:($clock|num), clock_max_mhz:($clock_max|num), mem_clock_mhz:($mem|num),
+      util:($util|num), temp:($temp|num), vram_mb:($vram|num),
+      limiter:(if bit(64) or bit(32) then "thermal" elif bit(8) or bit(128) then "hardware"
+               elif ($util|num // 0) < 10 or bit(1) then "idle" elif bit(4) then "power" else "none" end)}'
+}
+
+# Raise each core's own frequency request back to the hardware maximum. That
+# lifts a stale user cap; a firmware or thermal limit stays, and the result
+# says which. Needs root, so it runs in a terminal, explains itself and asks.
+cpu_ceiling_reset() {
+  local policy max reply ceiling top boost
+  # With boost off (Quiet, or power-saver), the base clock is the intended
+  # limit, and raising scaling_max_freq can't change it. Say so instead of
+  # asking for sudo to do nothing.
+  boost=$(read_file /sys/devices/system/cpu/cpu0/cpufreq/boost)
+  if [[ "$boost" == 0 ]]; then
+    ceiling=$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort -n | tail -n1) / 1000 ))
+    printf '%s\n' \
+      "CPU boost is off in the current mode, so the cores stop at their base clock (${ceiling} MHz)." \
+      'That is intended, not a cap, and nothing here can raise it.' \
+      'Switch to Balanced or Performance to turn boost on, then check again.' ''
+    printf 'Press Enter to close. '; read -r _
+    return 0
+  fi
+  printf '%s\n' \
+    'The CPU clock ceiling is below what this processor can reach.' \
+    'This raises each core'"'"'s own frequency limit back to its hardware maximum.' \
+    'A limit set by the firmware or by temperature is not affected.' \
+    'It lasts until the next boot and needs sudo.' ''
+  printf 'Raise the limit? [y/N] '
+  read -r reply
+  [[ "${reply,,}" == y ]] || { printf 'Nothing changed.\n'; return 0; }
+  for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+    max=$(read_file "$policy/amd_pstate_max_freq" "$(read_file "$policy/cpuinfo_max_freq")")
+    is_uint "$max" || continue
+    printf '%s\n' "$max" | sudo tee "$policy/scaling_max_freq" >/dev/null
+  done
+  ceiling=$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort -n | tail -n1) / 1000 ))
+  top=$( { cat /sys/devices/system/cpu/cpu*/cpufreq/amd_pstate_max_freq 2>/dev/null || cat /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq; } | sort -n | tail -n1)
+  top=$((top / 1000))
+  boost=$(read_file /sys/devices/system/cpu/cpu0/cpufreq/boost)
+  printf '\nCeiling now %s MHz of %s MHz.\n' "$ceiling" "$top"
+  if [[ "$boost" != 1 ]]; then
+    printf '%s\n' 'Boost is off in the current mode, so the base clock is the limit for now.' \
+      'Switch to Balanced or Performance to see the full range.'
+  elif ((ceiling * 10 < top * 9)); then
+    printf '%s\n' 'Still limited: another source, most likely the firmware, is holding the clock.' \
+      'G14 Controls cannot lift that one. A reboot usually clears it.'
+  else
+    printf 'Full clock range restored.\n'
+  fi
+  refresh_widget
+  printf 'Press Enter to close. '; read -r _
+}
+
+# ------------------------------------------------------------------- hotkeys
 
 hotkey_is_valid() {
   local key="${1:-}"
@@ -705,14 +1220,13 @@ hotkeys_guide() {
   printf '%s\n' \
     'G14 hotkey setup is optional and only changes a clearly marked block in ~/.config/hypr/bindings.lua.' \
     '' \
-    '1. In a terminal, run wev and press each physical G14 key once.' \
-    '2. Record the key symbol: common defaults are XF86Launch1 (M4), XF86Launch3 (Aura),' \
+    '1. Run wev and press each physical G14 key once.' \
+    '2. Note each key symbol. Common defaults: XF86Launch1 (M4 / ROG), XF86Launch3 (Aura),' \
     '   XF86Launch4 / XF86Fn_F5 (profile), and SUPER + SHIFT + S (F6 screenshot).' \
     '3. Run g14ctl hotkeys setup, use those symbols, review the summary, and confirm.' \
     '' \
-    'The setup makes a timestamped backup, preserves everything outside its marked block,' \
-    'installs the small g14ctl command wrapper if it is safe to do so, reloads Hyprland,' \
-    'and leaves unrelated bindings untouched. Enter - for any mapping you do not want.' \
+    'Setup backs up bindings.lua, keeps everything outside its marked block, installs the small' \
+    'g14ctl command wrapper when that is safe, reloads Hyprland and checks for errors.' \
     'Run g14ctl hotkeys remove before uninstalling the plugin.'
 }
 
@@ -731,7 +1245,6 @@ ensure_g14ctl_wrapper() {
   if [[ -e "$g14ctl_wrapper" ]] && ! g14ctl_wrapper_is_managed; then
     die "refusing to replace existing $g14ctl_wrapper; use your existing command or remove it first"
   fi
-
   mkdir -p "$g14ctl_wrapper_dir"
   temporary_wrapper=$(mktemp "$g14ctl_wrapper_dir/.g14ctl.XXXXXX")
   printf '%s\n' \
@@ -748,15 +1261,12 @@ write_hotkey_block() {
   local m4_key="$1" aura_key="$2" profile_key="$3" profile_alt_key="$4" screenshot_key="$5"
   local temporary_bindings backup_path
   mkdir -p "$hypr_config_dir"
-  [[ ! -e "$hypr_bindings_file" || -f "$hypr_bindings_file" ]] \
-    || die "$hypr_bindings_file is not a regular file"
-
+  [[ ! -e "$hypr_bindings_file" || -f "$hypr_bindings_file" ]] || die "$hypr_bindings_file is not a regular file"
   if [[ -f "$hypr_bindings_file" ]]; then
     backup_path="$hypr_bindings_file.g14-controls.$(date +%Y%m%d-%H%M%S).bak"
     cp -a "$hypr_bindings_file" "$backup_path"
     printf 'Backup: %s\n' "$backup_path"
   fi
-
   temporary_bindings=$(mktemp "$hypr_config_dir/.bindings.lua.g14-controls.XXXXXX")
   if [[ -f "$hypr_bindings_file" ]]; then
     awk -v start="$hotkey_block_start" -v end="$hotkey_block_end" '
@@ -765,36 +1275,37 @@ write_hotkey_block() {
       !skipping { print }
     ' "$hypr_bindings_file" > "$temporary_bindings"
   fi
-
-  printf '\n%s\n' "$hotkey_block_start" >> "$temporary_bindings"
-  printf '%s\n' '-- Optional ASUS G14 keys. Generated by g14ctl hotkeys setup.' >> "$temporary_bindings"
-  if [[ -n "$m4_key" ]]; then
-    printf 'hl.unbind("%s")\n' "$m4_key" >> "$temporary_bindings"
-    printf 'o.bind("%s", "G14 controls", "omarchy-shell shell toggle ayumad.g14-controls")\n' "$m4_key" >> "$temporary_bindings"
-  fi
-  if [[ -n "$aura_key" ]]; then
-    printf 'hl.unbind("%s")\n' "$aura_key" >> "$temporary_bindings"
-    printf 'o.bind("%s", "Cycle Aura effect", "g14ctl aura-next")\n' "$aura_key" >> "$temporary_bindings"
-  fi
-  if [[ -n "$profile_key" ]]; then
-    printf 'hl.unbind("%s")\n' "$profile_key" >> "$temporary_bindings"
-    printf 'o.bind("%s", "Cycle G14 profile", "g14ctl profile next")\n' "$profile_key" >> "$temporary_bindings"
-  fi
-  if [[ -n "$profile_alt_key" && "$profile_alt_key" != "$profile_key" ]]; then
-    printf 'hl.unbind("%s")\n' "$profile_alt_key" >> "$temporary_bindings"
-    printf 'o.bind("%s", "Cycle G14 profile", "g14ctl profile next")\n' "$profile_alt_key" >> "$temporary_bindings"
-  fi
-  if [[ -n "$screenshot_key" ]]; then
-    printf 'hl.unbind("%s")\n' "$screenshot_key" >> "$temporary_bindings"
-    printf 'o.bind("%s", "Screenshot", "omarchy-capture-screenshot")\n' "$screenshot_key" >> "$temporary_bindings"
-  fi
-  printf '%s\n' "$hotkey_block_end" >> "$temporary_bindings"
+  {
+    printf '\n%s\n' "$hotkey_block_start"
+    printf '%s\n' '-- Optional ASUS G14 keys. Generated by g14ctl hotkeys setup.'
+    if [[ -n "$m4_key" ]]; then
+      printf 'hl.unbind("%s")\n' "$m4_key"
+      printf 'o.bind("%s", "G14 controls", "omarchy-shell shell toggle ayumad.g14-controls")\n' "$m4_key"
+    fi
+    if [[ -n "$aura_key" ]]; then
+      printf 'hl.unbind("%s")\n' "$aura_key"
+      printf 'o.bind("%s", "Cycle keyboard effect", "g14ctl aura next")\n' "$aura_key"
+    fi
+    if [[ -n "$profile_key" ]]; then
+      printf 'hl.unbind("%s")\n' "$profile_key"
+      printf 'o.bind("%s", "Cycle G14 profile", "g14ctl profile next")\n' "$profile_key"
+    fi
+    if [[ -n "$profile_alt_key" && "$profile_alt_key" != "$profile_key" ]]; then
+      printf 'hl.unbind("%s")\n' "$profile_alt_key"
+      printf 'o.bind("%s", "Cycle G14 profile", "g14ctl profile next")\n' "$profile_alt_key"
+    fi
+    if [[ -n "$screenshot_key" ]]; then
+      printf 'hl.unbind("%s")\n' "$screenshot_key"
+      printf 'o.bind("%s", "Screenshot", "omarchy-capture-screenshot")\n' "$screenshot_key"
+    fi
+    printf '%s\n' "$hotkey_block_end"
+  } >> "$temporary_bindings"
   mv -f "$temporary_bindings" "$hypr_bindings_file"
 }
 
 reload_hyprland() {
-  command -v hyprctl >/dev/null 2>&1 || return
-  hyprctl reload
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  hyprctl reload >/dev/null
   local errors
   errors=$(hyprctl configerrors 2>&1 || true)
   if [[ -n "$errors" ]]; then
@@ -807,14 +1318,7 @@ reload_hyprland() {
 hotkeys_setup() {
   local m4_key="XF86Launch1" aura_key="XF86Launch3" profile_key="XF86Launch4"
   local profile_alt_key="XF86Fn_F5" screenshot_key="SUPER + SHIFT + S" reply
-
   hotkeys_guide
-  if command -v wev >/dev/null 2>&1; then
-    printf '%s\n' 'Tip: run wev in another terminal now if you need to identify a key.'
-  else
-    printf '%s\n' 'Tip: install wev first if you need to identify your key events.'
-  fi
-
   printf '\nUse the common G14 defaults shown above? [Y/n] '
   IFS= read -r reply
   case "$reply" in
@@ -828,21 +1332,18 @@ hotkeys_setup() {
       ;;
     *) printf '%s\n' 'Cancelled — choose Y for defaults or N to configure each key.'; return ;;
   esac
-
   if [[ -e "$g14ctl_wrapper" ]] && ! g14ctl_wrapper_is_managed; then
     die "refusing to replace existing $g14ctl_wrapper; no bindings were changed"
   fi
-
   printf '\n%s\n' 'The following bindings will be installed (a single marked block only):'
   [[ -n "$m4_key" ]] && printf '  M4 / ROG: %s -> G14 controls\n' "$m4_key"
-  [[ -n "$aura_key" ]] && printf '  Aura: %s -> next Aura effect\n' "$aura_key"
+  [[ -n "$aura_key" ]] && printf '  Aura: %s -> next keyboard effect\n' "$aura_key"
   [[ -n "$profile_key" ]] && printf '  Profile: %s -> next profile\n' "$profile_key"
   [[ -n "$profile_alt_key" && "$profile_alt_key" != "$profile_key" ]] && printf '  Alternate profile: %s -> next profile\n' "$profile_alt_key"
   [[ -n "$screenshot_key" ]] && printf '  Screenshot: %s -> screenshot (overrides that key)\n' "$screenshot_key"
   printf '%s' 'Write this block and reload Hyprland? [y/N] '
   IFS= read -r reply
   [[ "$reply" =~ ^[yY]([eE][sS])?$ ]] || { printf '%s\n' 'Cancelled — no files were changed.'; return; }
-
   ensure_g14ctl_wrapper
   write_hotkey_block "$m4_key" "$aura_key" "$profile_key" "$profile_alt_key" "$screenshot_key"
   reload_hyprland
@@ -853,78 +1354,125 @@ hotkeys_remove() {
   local temporary_bindings backup_path
   if [[ ! -f "$hypr_bindings_file" ]] || ! grep -Fqx -- "$hotkey_block_start" "$hypr_bindings_file"; then
     printf '%s\n' 'No managed G14 hotkey block was found.'
-    return
+  else
+    backup_path="$hypr_bindings_file.g14-controls.$(date +%Y%m%d-%H%M%S).bak"
+    cp -a "$hypr_bindings_file" "$backup_path"
+    temporary_bindings=$(mktemp "$hypr_config_dir/.bindings.lua.g14-controls.XXXXXX")
+    awk -v start="$hotkey_block_start" -v end="$hotkey_block_end" '
+      $0 == start { skipping = 1; next }
+      $0 == end { skipping = 0; next }
+      !skipping { print }
+    ' "$hypr_bindings_file" > "$temporary_bindings"
+    mv -f "$temporary_bindings" "$hypr_bindings_file"
+    printf 'Backup: %s\n' "$backup_path"
+    reload_hyprland
+    printf '%s\n' 'Removed the managed G14 hotkey block.'
   fi
-
-  backup_path="$hypr_bindings_file.g14-controls.$(date +%Y%m%d-%H%M%S).bak"
-  cp -a "$hypr_bindings_file" "$backup_path"
-  temporary_bindings=$(mktemp "$hypr_config_dir/.bindings.lua.g14-controls.XXXXXX")
-  awk -v start="$hotkey_block_start" -v end="$hotkey_block_end" '
-    $0 == start { skipping = 1; next }
-    $0 == end { skipping = 0; next }
-    !skipping { print }
-  ' "$hypr_bindings_file" > "$temporary_bindings"
-  mv -f "$temporary_bindings" "$hypr_bindings_file"
   if g14ctl_wrapper_is_managed; then
     rm -f -- "$g14ctl_wrapper"
     printf '%s\n' "Removed managed wrapper: $g14ctl_wrapper"
   fi
-  printf 'Backup: %s\n' "$backup_path"
-  reload_hyprland
-  printf '%s\n' 'Removed the managed G14 hotkey block.'
+}
+
+hotkeys_installed() {
+  [[ -f "$hypr_bindings_file" ]] && grep -Fqx -- "$hotkey_block_start" "$hypr_bindings_file"
 }
 
 open_gui() {
   command -v rog-control-center >/dev/null 2>&1 || die "rog-control-center is not installed"
-  uwsm-app -- rog-control-center >/dev/null 2>&1 &
+  if command -v uwsm-app >/dev/null 2>&1; then
+    uwsm-app -- rog-control-center >/dev/null 2>&1 &
+  else
+    setsid rog-control-center >/dev/null 2>&1 &
+  fi
+}
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: g14ctl COMMAND [ARGS]
+
+  status                         JSON state for the plugin
+  budget                         JSON power budget: each mode's facts and what it has been seen doing
+  telemetry                      JSON sensor readings (never wakes the dGPU)
+  fans [PROFILE]                 JSON fan curves for a profile (default: active)
+
+  profile quiet|balanced|performance|next|prev
+  profile auto AC BATTERY        different profiles on AC and on battery
+  tuning on|off                  custom power limits for the active profile
+  limit NAME VALUE|default       set a power limit (ppt_pl1_spl, nv_temp_target, ...)
+  limits reset                   restore every power limit to its default
+  fan-curve PROFILE FAN DATA     eight points, e.g. 40c:10%,50c:20%,...
+  fans-enable PROFILE true|false
+  fans-reset PROFILE             firmware defaults (PROFILE must be active)
+
+  graphics integrated|hybrid|ultimate
+  keyboard off|low|med|high|up|down
+  aura MODE [COLOR] [COLOR2] [SPEED] [DIRECTION]   use - to keep a value
+  aura next
+  aura-lock on|off|apply
+  aura-power BOOT AWAKE SLEEP SHUTDOWN             true/false each
+  slash on|off | mode NAME | brightness 0-255 | interval 0-5
+  slash boot|shutdown|sleep|battery|warning true|false
+
+  battery limit 20-100 | oneshot
+  refresh HZ|max|min
+  overdrive on|off
+  boot-sound on|off
+  airplane
+  hotkeys guide|capture|setup|remove|status
+  cpu-ceiling reset              restore the CPU clock ceiling (asks first, needs sudo)
+  gui
+EOF
+  exit 2
 }
 
 case "${1:-status}" in
   status) status_json ;;
-  profile) set_profile "${2:-}" ;;
+  telemetry) telemetry_json ;;
+  budget) read -r _p _ _ < <(profile_state); budget_json "${_p:-Balanced}" ;;
+  cpu-ceiling) [[ "${2:-}" == reset ]] || die "usage: cpu-ceiling reset"; cpu_ceiling_reset ;;
+  fans) fans_json "${2:-}" ;;
+  profile) set_profile "${2:-}" "${3:-}" "${4:-}" ;;
+  tuning) set_tuning "${2:-}" ;;
+  limit) set_ppt "${2:-}" "${3:-}" ;;
+  limits) [[ "${2:-}" == reset ]] && reset_ppt || usage ;;
+  fan-curve) set_fan_curve "${2:-}" "${3:-}" "${4:-}" ;;
+  fans-enable) set_fans_enabled "${2:-}" "${3:-}" ;;
+  fans-reset) reset_fans "${2:-}" ;;
   graphics|gpu) set_graphics "${2:-}" ;;
   keyboard|leds) set_keyboard "${2:-}" ;;
-  gui|open-gui) open_gui ;;
+  aura)
+    if [[ "${2:-}" == next ]]; then aura_next
+    else set_aura "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"
+    fi ;;
+  aura-next) aura_next ;;                                   # 1.x hotkey blocks
+  aura-static) set_aura static "${2:-}" ;;                  # 1.x compatibility
+  aura-mode) set_aura "${2:-}" "${3:-}" ;;                  # 1.x compatibility
+  aura-lock) set_aura_lock "${2:-}" ;;
+  aura-power) set_aura_power "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+  slash) set_slash "${2:-}" "${3:-}" ;;
+  slash-mode) set_slash mode "${2:-}" ;;                    # 1.x compatibility
+  slash-brightness) set_slash brightness "${2:-}" ;;        # 1.x compatibility
+  battery)
+    case "${2:-}" in
+      limit) set_charge_limit "${3:-}" ;;
+      oneshot) battery_oneshot ;;
+      *) usage ;;
+    esac ;;
+  refresh) set_refresh "${2:-}" "${3:-}" ;;
+  overdrive) set_toggle_attr panel_overdrive "${2:-}" "Panel overdrive" ;;
+  boot-sound) set_toggle_attr boot_sound "${2:-}" "Boot sound" ;;
   airplane|wireless) toggle_airplane ;;
-  aura-static)
-    [[ "${2:-}" =~ ^[0-9A-Fa-f]{6}$ ]] || die "aura-static requires a 6-digit RGB value, e.g. 33ccff"
-    set_aura_mode static "$2"
-    ;;
-  aura-mode)
-    set_aura_mode "${2:-}" "${3:-ff2244}"
-    ;;
-  aura-next)
-    "$asusctl_bin" aura effect --next-mode >/dev/null 2>&1
-    aura_lock_enabled && write_aura_lock "$(aura_mode_name)" "$(aura_color)" || true
-    notify "Keyboard Aura: next effect"
-    ;;
-  aura-lock)
-    set_aura_lock "${2:-}"
-    ;;
   hotkeys)
     case "${2:-guide}" in
       guide) hotkeys_guide ;;
       capture) hotkeys_capture ;;
       setup) hotkeys_setup ;;
       remove) hotkeys_remove ;;
-      *) die "hotkeys must be guide, capture, setup, or remove" ;;
-    esac
-    ;;
-  slash)
-    case "${2:-}" in
-      on) "$asusctl_bin" slash --enable ;;
-      off) "$asusctl_bin" slash --disable ;;
-      *) die "slash must be on or off" ;;
-    esac
-    ;;
-  slash-mode)
-    set_slash_mode "${2:-}"
-    ;;
-  slash-brightness)
-    set_slash_brightness "${2:-}"
-    ;;
-  *)
-    printf '%s\n' 'Usage: g14ctl {status|gui|profile {adaptive|quiet|balanced|performance|next}|graphics {integrated|hybrid|ultimate}|keyboard {off|low|med|high|up|down|cycle}|aura-static RRGGBB|aura-mode MODE [RRGGBB]|aura-next|aura-lock {on|off|apply}|airplane|hotkeys {guide|capture|setup|remove}|slash {on|off}|slash-mode MODE|slash-brightness 0-255}' >&2
-    exit 2
-    ;;
+      status) hotkeys_installed && echo installed || echo absent ;;
+      *) die "hotkeys must be guide, capture, setup, remove or status" ;;
+    esac ;;
+  gui|open-gui) open_gui ;;
+  -h|--help|help) usage ;;
+  *) usage ;;
 esac

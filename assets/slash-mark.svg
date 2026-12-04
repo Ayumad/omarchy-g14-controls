@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="G14 Controls">
+  <rect x="0.57" y="105.93" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="1" transform="rotate(-45 8.57 111.43)"/>
+  <rect x="17.71" y="88.79" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="1" transform="rotate(-45 25.71 94.29)"/>
+  <rect x="34.86" y="71.64" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="1" transform="rotate(-45 42.86 77.14)"/>
+  <rect x="52.00" y="54.50" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="1" transform="rotate(-45 60.00 60.00)"/>
+  <rect x="69.14" y="37.36" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="0.25" transform="rotate(-45 77.14 42.86)"/>
+  <rect x="86.29" y="20.21" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="0.25" transform="rotate(-45 94.29 25.71)"/>
+  <rect x="103.43" y="3.07" width="16.00" height="11" rx="5.5" fill="#4c9be8" opacity="0.25" transform="rotate(-45 111.43 8.57)"/>
+</svg>

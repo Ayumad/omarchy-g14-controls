@@ -1,330 +1,314 @@
 import QtQuick
-import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
+import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
+import "components"
+import "Model.js" as Model
 
 BarWidget {
   id: root
   moduleName: "ayumad.g14-controls"
-  property string profile: ""
-  property bool adaptive: false
-  property string gpuMode: ""
-  property string gpuPending: ""
-  property string gpuTargetMode: ""
-  property string runtime: ""
-  property string gpuName: ""
-  property string igpuName: ""
-  property string dgpuName: ""
-  property string keyboard: ""
-  property var panelAnchor: null
-  readonly property string rogLogoSource: "file:///usr/share/icons/hicolor/512x512/apps/rog-control-center.png"
+
   readonly property string configHome: Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")
   readonly property string helperPath: configHome + "/omarchy/plugins/ayumad.g14-controls/g14ctl"
-  property int refreshIntervalSec: Number(setting("refreshIntervalSec", 10))
+  readonly property bool showProfileGlyph: setting("showProfileGlyph", true) !== false
+  readonly property bool showGpuGlyph: setting("showGpuGlyph", true) !== false
+  readonly property string refreshMode: String(setting("refreshMode", "manual"))
+  readonly property int keyboardIdleSec: Number(setting("keyboardIdleSec", 0)) || 0
+  readonly property bool keyboardIdleBatteryOnly: setting("keyboardIdleBatteryOnly", true) === true
+  readonly property bool onBattery: UPower.onBattery
+  readonly property color glyphColor: root.bar ? root.bar.foreground : Color.foreground
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  property var panelAnchor: null
+  property string idleSavedLevel: ""
 
-  // The shell's default open-panel mark belongs to a bar module, while this
-  // module contains three independent glyphs. Keep that group-level mark at
-  // zero size and paint the active glyph's mark locally below.
+  // This module paints its own open-panel mark under the glyph that opened it.
   readonly property real openPanelIndicatorWidth: 0.1
   readonly property real openPanelIndicatorHeight: 0.1
 
-  // Each state gets its own compact, directly hoverable glyph.
-  implicitWidth: root.vertical ? root.barSize : glyphRow.implicitWidth
-  implicitHeight: root.barSize
+  implicitWidth: root.vertical ? root.barSize : glyphs.implicitWidth
+  implicitHeight: root.vertical ? glyphs.implicitHeight : root.barSize
 
-  function profileGlyph() {
-    switch (root.profile.toLowerCase()) {
-      case "quiet": return "󰌪"
-      case "balanced": return "󰊚"
-      case "performance": return "󰓅"
-      default: return "󰂄"
-    }
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  property alias g14: core
+  G14State {
+    id: core
+    helperPath: root.helperPath
+    statusIntervalMs: Math.max(5, Number(root.setting("refreshIntervalSec", 10))) * 1000
   }
 
-  function profileTooltip() {
-    var current = root.profile || "unknown"
-    return root.adaptive ? "Adaptive profile · " + current + " now" : "Profile: " + current
+  // ------------------------------------------------------------- settings
+  function setSetting(key, value) {
+    var next = Object.assign({}, root.settings)
+    next[key] = value
+    root.settings = next
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, next)
   }
 
-  function adaptiveLevel() {
-    switch (root.profile.toLowerCase()) {
-      case "quiet": return 1
-      case "performance": return 3
-      default: return 2
-    }
-  }
-
-  function gpuGlyph() {
-    // Follow the selected firmware mode, or its queued reboot target. Runtime
-    // activity is intentionally not used here: Hybrid mode wakes the dGPU for
-    // individual applications and must not make the bar glyph oscillate.
-    return (root.gpuTargetMode || root.gpuPending || root.gpuMode).toLowerCase() === "ultimate" ? "󰢮" : ""
-  }
-
-  function openView(view, anchor) {
+  // ------------------------------------------------------------- panel
+  function openPage(page, anchor) {
     var target = panelLoader.item
     if (!target) return
-    root.panelAnchor = anchor || deviceButton
-    if ("view" in target) target.view = view
-    root.injectPanel()
-    target.open()
+    root.panelAnchor = anchor || slashButton
+    inject()
+    target.openPage(page)
   }
 
-  function toggleView(view, anchor) {
+  function togglePage(page, anchor) {
     var target = panelLoader.item
     if (!target) return
-    var nextAnchor = anchor || deviceButton
-    if (target.opened && target.view === view && root.panelAnchor === nextAnchor) {
-      target.close()
-    } else {
-      root.openView(view, nextAnchor)
-    }
+    var next = anchor || slashButton
+    if (target.opened && root.panelAnchor === next && target.page === page) target.close()
+    else root.openPage(page, next)
   }
 
-  function open() { root.openView("all", deviceButton) }
+  function open() { openPage(panelLoader.item ? panelLoader.item.page : "power", slashButton) }
   function close() { if (panelLoader.item) panelLoader.item.close() }
-  function toggle() { root.toggleView("all", deviceButton) }
-
-  function refresh() {
-    if (!statusProc.running) statusProc.running = true
-    if (panelLoader.item && panelLoader.item.refresh) panelLoader.item.refresh()
+  function toggle() {
+    var target = panelLoader.item
+    if (target && target.opened) target.close()
+    else root.open()
   }
 
-  function cycleProfile() {
-    runAction(["profile", "next"])
+  function inject() {
+    var target = panelLoader.item
+    if (!target) return
+    target.bar = root.bar
+    target.settings = root.settings
+    target.anchorItem = root.panelAnchor || slashButton
+    target.hostWidget = root
   }
 
-  function handleGlyphPress(mouseButton, view, anchor) {
-    if (mouseButton === Qt.LeftButton) {
-      root.toggleView(view, anchor)
-    } else if (mouseButton === Qt.RightButton) {
-      root.cycleProfile()
-    } else if (mouseButton === Qt.MiddleButton) {
-      root.refresh()
+  function press(button, page, anchor) {
+    if (button === Qt.LeftButton) root.togglePage(page, anchor)
+    else if (button === Qt.RightButton) core.run(["profile", "next"])
+    else if (button === Qt.MiddleButton) core.refresh()
+  }
+
+  // ------------------------------------------------------------- automation
+  function applyRefreshPolicy() {
+    if (root.refreshMode !== "auto" || !core.loaded) return
+    var display = core.status.display || {}
+    var rate = Model.autoRefreshRate(display.rates || [], root.onBattery)
+    if (rate && rate !== display.refresh) core.run(["refresh", String(rate), "quiet"])
+  }
+
+  onOnBatteryChanged: {
+    core.refresh()
+    refreshPolicyTimer.restart()
+  }
+  onRefreshModeChanged: applyRefreshPolicy()
+
+  Connections {
+    target: core
+    function onLoadedChanged() { root.applyRefreshPolicy() }
+  }
+
+  Timer {
+    // asusd and the shell both react to a power-source change; let them settle.
+    id: refreshPolicyTimer
+    interval: 1500
+    onTriggered: { root.applyRefreshPolicy(); core.refresh() }
+  }
+
+  // Keyboard backlight timeout. The monitor is created only while it is
+  // wanted, with its final timeout: Quickshell does not start watching when an
+  // existing IdleMonitor is enabled later. Inhibitors (a playing video, an app
+  // keeping the screen on) are ignored where the compositor allows it: they
+  // keep the display awake, but nobody is typing, so the keys can go dark.
+  readonly property bool keyboardIdleWanted: keyboardIdleSec > 0 && (!keyboardIdleBatteryOnly || onBattery)
+
+  function keyboardIdleChanged(idle) {
+    if (idle) {
+      var level = core.keyboard
+      if (level && level !== "off" && level !== "unknown") {
+        root.idleSavedLevel = level
+        core.run(["keyboard", "off"], { keyboard: "off" })
+      }
+    } else if (root.idleSavedLevel) {
+      var restore = root.idleSavedLevel
+      root.idleSavedLevel = ""
+      core.run(["keyboard", restore], { keyboard: restore })
     }
   }
 
-  function graphicsTooltip() {
-    var mode = (root.gpuTargetMode || root.gpuPending || root.gpuMode || "unknown").toUpperCase()
-    var name = root.gpuName || root.dgpuName || root.igpuName || "GPU"
-    var pending = root.gpuPending ? " · queued · reboot required" : ""
-    var current = root.gpuMode && root.gpuMode.toUpperCase() !== mode
-      ? " · running " + root.gpuMode.toUpperCase()
-      : ""
-    var runtime = root.runtime ? " · dGPU " + root.runtime : ""
-    return name + " · " + mode + pending + current + runtime
-  }
+  onKeyboardIdleWantedChanged: if (!keyboardIdleWanted && idleSavedLevel) keyboardIdleChanged(false)
 
-  function glyphIsActive(button) {
-    return root.opened && root.panelAnchor === button
-  }
-
-  function runAction(args) {
-    if (actionProc.running) return
-    actionProc.command = [root.helperPath].concat(args)
-    actionProc.running = true
-  }
-
-  function injectPanel() {
-    var target = panelLoader.item
-    if (!target) return
-    if ("bar" in target) target.bar = root.bar
-    if ("settings" in target) target.settings = root.settings
-    if ("anchorItem" in target) target.anchorItem = root.panelAnchor || deviceButton
-    if ("hostWidget" in target) target.hostWidget = root
-  }
-
-  Process {
-    id: statusProc
-    command: [root.helperPath, "status"]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        try {
-          var value = JSON.parse(text)
-          root.profile = value.profile || ""
-          root.adaptive = value.adaptive === true
-          root.gpuMode = value.gpu_mode || ""
-          root.gpuPending = value.gpu_pending || ""
-          root.gpuTargetMode = value.gpu_target_mode || root.gpuPending || root.gpuMode
-          root.runtime = value.dgpu_runtime || value.nvidia_runtime || ""
-          root.gpuName = value.gpu_name || ""
-          root.igpuName = value.igpu_name || ""
-          root.dgpuName = value.dgpu_name || ""
-          root.keyboard = value.keyboard_brightness || ""
-        } catch (error) {}
+  Loader {
+    active: root.keyboardIdleWanted
+    sourceComponent: Component {
+      Item {
+        IdleMonitor {
+          timeout: Math.max(5, root.keyboardIdleSec)
+          respectInhibitors: false
+          onIsIdleChanged: root.keyboardIdleChanged(isIdle)
+        }
       }
     }
   }
 
-  Process {
-    id: actionProc
-    stdout: StdioCollector { waitForEnd: true }
-    stderr: StdioCollector { waitForEnd: true }
-    onExited: root.refresh()
-  }
-
-  Timer {
-    interval: Math.max(5000, root.refreshIntervalSec * 1000)
-    running: true
-    repeat: true
-    onTriggered: root.refresh()
-  }
-
-  Loader {
-    id: panelLoader
-    active: true
-    source: Qt.resolvedUrl("Panel.qml")
-    visible: false
-    onLoaded: {
-      root.injectPanel()
-      Qt.callLater(root.injectPanel)
-    }
-  }
-
-  onBarChanged: root.injectPanel()
-  onSettingsChanged: root.injectPanel()
-
+  // ------------------------------------------------------------- IPC
   IpcHandler {
     target: "ayumad.g14-controls"
 
-    function refresh(): void { root.refresh() }
-    function profileChanged(profileName: string): void {
-      if (profileName) root.profile = profileName
-      root.refresh()
-    }
+    function refresh(): void { core.refresh() }
+    function profileChanged(profileName: string): void { core.refresh() }
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function openProfile(): void { root.openView("profile", profileButton) }
-    function openGraphics(): void { root.openView("graphics", gpuButton) }
+    function openPage(page: string): void { root.openPage(page, slashButton) }
+    function openProfile(): void { root.openPage("power", profileButton.visible ? profileButton : slashButton) }
+    function openGraphics(): void { root.openPage("graphics", gpuButton.visible ? gpuButton : slashButton) }
   }
 
-  Row {
-    id: glyphRow
+  Loader {
+    id: panelLoader
+    source: Qt.resolvedUrl("Panel.qml")
+    visible: false
+    onLoaded: { root.inject(); Qt.callLater(root.inject) }
+  }
+
+  onBarChanged: inject()
+  onSettingsChanged: inject()
+
+  // ------------------------------------------------------------- glyphs
+  function profileTooltip() {
+    var name = strings.t("profile." + String(core.profile).toLowerCase())
+    if (!core.autoProfile) return strings.t("bar.profile").arg(name)
+    return strings.t("bar.profileAuto").arg(name)
+      .arg(strings.t("profile." + String(core.acProfile).toLowerCase()))
+      .arg(strings.t("profile." + String(core.batteryProfile).toLowerCase()))
+  }
+
+  function gpuTooltip() {
+    var s = core.status
+    var mode = strings.t("gpu." + core.gpuTarget)
+    var name = core.gpuTarget === "integrated" ? s.igpu_name
+      : core.gpuTarget === "ultimate" ? s.dgpu_name
+      : (s.igpu_name || "") + " + " + (s.dgpu_name || "")
+    var text = mode + " · " + (name || "")
+    if (core.gpuPending) text += " · " + strings.t("gpu.afterReboot").toLowerCase()
+    if (core.dgpuRuntime === "active") text += " · " + strings.t("bar.dgpuAwake")
+    return text
+  }
+
+  function glyphActive(button) { return root.opened && root.panelAnchor === button }
+
+  Grid {
+    id: glyphs
     anchors.centerIn: parent
+    columns: root.vertical ? 1 : 3
     spacing: Style.space(1)
 
     BarIconButton {
-      id: deviceButton
+      id: slashButton
       bar: root.bar
-      opticalSize: Style.space(20)
       iconComponent: Component {
-        Item {
-          Image {
-            id: rogMark
-            anchors.fill: parent
-            source: root.rogLogoSource
-            fillMode: Image.PreserveAspectFit
-            smooth: true
-            mipmap: true
-            visible: false
-            layer.enabled: true
-          }
-
-          MultiEffect {
-            anchors.fill: rogMark
-            source: rogMark
-            autoPaddingEnabled: false
-            colorization: 1.0
-            colorizationColor: root.bar ? root.bar.foreground : Color.foreground
-          }
+        SlashMark {
+          segments: 3
+          level: Model.profileLevel(core.profile) / 3
+          color: root.glyphColor
+          dimOpacity: 0.32
+          thickness: Math.max(2, Math.round(height * 0.17))
+          gapRatio: 0.28
         }
       }
-      tooltipText: "G14 controls"
-      onPressed: function(mouseButton) { root.handleGlyphPress(mouseButton, "all", deviceButton) }
-
-      ActiveGlyphIndicator { active: root.glyphIsActive(deviceButton) }
+      tooltipText: strings.t("bar.title").arg(strings.t("profile." + String(core.profile).toLowerCase()))
+      onPressed: function(b) { root.press(b, panelLoader.item ? panelLoader.item.page : "power", slashButton) }
+      ActiveMark { active: root.glyphActive(slashButton) }
     }
 
     BarIconButton {
       id: profileButton
+      visible: root.showProfileGlyph
       bar: root.bar
       iconComponent: Component {
         Item {
           Text {
-            visible: !root.adaptive
             anchors.centerIn: parent
-            text: root.profileGlyph()
-            color: root.bar ? root.bar.foreground : Color.foreground
+            anchors.verticalCenterOffset: core.autoProfile ? -Style.space(1) : 0
+            textFormat: Text.PlainText
+            text: Model.profileGlyph(core.autoProfile ? "auto" : core.profile)
+            color: root.glyphColor
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.bar.iconFont
           }
 
-          // Adaptive is a distinct automatic state. Its circular base glyph
-          // does not reuse a native profile icon; the small level marks vary
-          // with the current Quiet, Balanced, or Performance target.
-          Item {
-            visible: root.adaptive
-            anchors.fill: parent
-
-            Text {
-              anchors.centerIn: parent
-              anchors.verticalCenterOffset: -Style.space(1)
-              text: "󱣲"
-              color: root.bar ? root.bar.foreground : Color.foreground
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-              font.pixelSize: Style.bar.iconFont
-            }
-
-            Row {
-              anchors.horizontalCenter: parent.horizontalCenter
-              anchors.bottom: parent.bottom
-              anchors.bottomMargin: Style.space(1)
-              spacing: Style.space(1)
-
-              Repeater {
-                model: root.adaptiveLevel()
-
-                Rectangle {
-                  width: Style.space(3)
-                  height: Style.space(2)
-                  radius: height / 2
-                  color: root.bar ? root.bar.foreground : Color.foreground
-                }
+          // Auto is a policy, not a fourth firmware profile: its own glyph,
+          // with one to three marks for the profile it is running right now.
+          Row {
+            visible: core.autoProfile
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            spacing: Style.space(1)
+            Repeater {
+              model: Model.profileLevel(core.profile)
+              Rectangle {
+                width: Style.space(3)
+                height: Style.space(2)
+                radius: Style.cornerRadius > 0 ? height / 2 : 0
+                color: root.glyphColor
               }
             }
           }
         }
       }
       tooltipText: root.profileTooltip()
-      onPressed: function(mouseButton) { root.handleGlyphPress(mouseButton, "profile", profileButton) }
-
-      ActiveGlyphIndicator { active: root.glyphIsActive(profileButton) }
+      onPressed: function(b) { root.press(b, "power", profileButton) }
+      ActiveMark { active: root.glyphActive(profileButton) }
     }
 
     BarIconButton {
       id: gpuButton
+      visible: root.showGpuGlyph
       bar: root.bar
-      text: root.gpuGlyph()
-      tooltipText: root.graphicsTooltip()
-      onPressed: function(mouseButton) { root.handleGlyphPress(mouseButton, "graphics", gpuButton) }
+      iconComponent: Component {
+        Item {
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: Model.gpuGlyph(core.gpuTarget)
+            color: root.glyphColor
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.bar.iconFont
+          }
 
-      ActiveGlyphIndicator { active: root.glyphIsActive(gpuButton) }
+          // A queued mode change waits for a reboot.
+          Rectangle {
+            visible: core.gpuPending !== ""
+            anchors.right: parent.right
+            anchors.top: parent.top
+            width: Style.space(4)
+            height: width
+            radius: width / 2
+            color: Color.accent
+          }
+        }
+      }
+      tooltipText: root.gpuTooltip()
+      onPressed: function(b) { root.press(b, "graphics", gpuButton) }
+      ActiveMark { active: root.glyphActive(gpuButton) }
     }
   }
 
-  component ActiveGlyphIndicator: Rectangle {
+  component ActiveMark: Rectangle {
     property bool active: false
-
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.bottom: parent.bottom
     anchors.bottomMargin: Style.space(2)
     width: Math.max(Style.space(10), Math.round(parent.width * 0.55))
     height: Style.space(2)
-    radius: height / 2
+    radius: Style.cornerRadius > 0 ? height / 2 : 0
     color: Color.accent
-    opacity: active ? 0.9 : 0.0
-    z: 1
-
-    Behavior on opacity {
-      NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
-    }
+    opacity: active ? 0.9 : 0
+    Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
   }
-
-  Component.onCompleted: root.refresh()
 }
